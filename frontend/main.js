@@ -138,7 +138,7 @@ function saveState() {
     localStorage.setItem(STATE_KEY, JSON.stringify({
       v:             STATE_VERSION,
       pinnedNodes:   [...pinnedNodes],
-      hiddenTracks:  [...hiddenTracks],
+      shownTracks:   tracks.filter(t => !hiddenTracks.has(t.id)).map(t => t.id),
       excludedNodes: [...excludedNodes],
     }));
   } catch (_) {}
@@ -189,7 +189,10 @@ async function init() {
   const validNodeIds  = new Set(allNodes.map(n => n.id));
 
   if (saved) {
-    hiddenTracks  = new Set(saved.hiddenTracks.filter(id => validTrackIds.has(id)));
+    // We save the tracks that are shown, so a track added later stays hidden.
+    // Older saves listed hidden tracks only: start those with no tracks shown.
+    const shown   = new Set(saved.shownTracks || []);
+    hiddenTracks  = new Set([...validTrackIds].filter(id => !shown.has(id)));
     pinnedNodes   = new Set(saved.pinnedNodes.filter(id => validNodeIds.has(id)));
     excludedNodes = new Set((saved.excludedNodes || []).filter(id => validNodeIds.has(id)));
   } else {
