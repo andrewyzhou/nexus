@@ -15,8 +15,14 @@ WorkingDirectory=/home/ubuntu/nexus
 #   NEXUS_API_PREFIX=/nexus/api     (default; only override to remove the prefix)
 EnvironmentFile=/home/ubuntu/nexus/.env
 
+# Most requests wait for Yahoo, news sites or Claude, so each worker runs 8
+# threads. With gthread, a long request (an AI summary) is not stopped after
+# --timeout: that only restarts a worker that hangs completely.
 ExecStart=/home/ubuntu/nexus/.venv/bin/gunicorn \
     --workers 4 \
+    --worker-class gthread \
+    --threads 8 \
+    --timeout 120 \
     --bind 127.0.0.1:5001 \
     --access-logfile /var/log/nexus/access.log \
     --error-logfile /var/log/nexus/error.log \

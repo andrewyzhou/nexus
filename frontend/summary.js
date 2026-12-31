@@ -314,7 +314,7 @@
     }
   }
 
-  async function runSummary({ kind, key, force, onData, _autoRegenAttempted }) {
+  async function runSummary({ kind, key, force, onData, onArticles, _autoRegenAttempted }) {
     const wrap = document.getElementById('ai-summary');
     const status = document.getElementById('summary-status');
     if (!wrap) return;
@@ -327,8 +327,11 @@
     if (kind === 'track') params.push('stream=1');
     const path = base + (params.length ? `?${params.join('&')}` : '');
 
+    // While a new summary is made, the old one stays on the page.
+    const old = _lastData && _lastData.headline ? _lastData : null;
+
     setControlsBusy(true);
-    if (kind === 'track') {
+    if (!old && kind === 'track') {
       // For tracks we know we're going to stream a constituent list —
       // render an empty progress shell up-front so the user sees a
       // status header (not just blank shimmer) the moment the request
@@ -341,14 +344,16 @@
             <div class="skeleton-line short"></div>
           </div>
         </div>`;
-    } else {
+    } else if (!old) {
       wrap.innerHTML = defaultSkeletonHTML();
     }
-    if (status) status.textContent = 'generating…';
+    if (_stampTimer) clearInterval(_stampTimer);
+    if (status) status.textContent = old ? 'updating…' : 'generating…';
 
     try {
       let data;
       if (kind === 'track') {
+        // These find nothing to change on the page while the old summary is shown.
         data = await postNDJSON(path, (evt) => {
           if (evt.type === 'noop') {
             // Padding event used to flush the proxy response buffer
@@ -356,18 +361,22 @@
             // movement before the real first stage starts.
             setProgressHead('Resolving constituents…');
           } else if (evt.type === 'meta') {
-            wrap.innerHTML = trackProgressHTML(evt.constituents || []);
+            if (!old) wrap.innerHTML = trackProgressHTML(evt.constituents || []);
           } else if (evt.type === 'company') {
             markProgressRow(evt.ticker, evt.headline, evt.article_count);
           } else if (evt.type === 'cached') {
             setProgressHead('Loading cached summary…');
           } else if (evt.type === 'synth') {
             setProgressHead('Synthesizing track-level brief…');
+            // The news is ready before the summary. Show it now, unless the
+            // old summary's [N] links still point at the old news.
+            if (!old && typeof onArticles === 'function') onArticles(evt.articles || []);
           }
         });
       } else {
         data = await postJSON(path);
       }
+      if (old && !data.headline) throw new Error('empty summary');
       _lastData = data;
       renderSummary(data);
       setStatus(data);
@@ -376,28 +385,32 @@
 
       // Auto-regen: if we didn't force and what came back is older than
       // STALE_DAYS_AUTO_REGEN, kick off a fresh generation in the
-      // background. We render the stale version first so the user sees
-      // SOMETHING immediately, then quietly swap it. One-shot so we
-      // don't loop if the regen also returns stale (shouldn't happen,
-      // but belt-and-suspenders).
+      // background. One-shot so we don't loop if the regen also returns
+      // stale (shouldn't happen, but belt-and-suspenders).
       if (!force && !_autoRegenAttempted) {
         const days = ageDays(data.generated_at);
         if (days != null && days >= STALE_DAYS_AUTO_REGEN) {
-          runSummary({ kind, key, force: true, onData,
+          runSummary({ kind, key, force: true, onData, onArticles,
                        _autoRegenAttempted: true });
           return;  // leave busy=true; the regen call will clear it
         }
       }
     } catch (err) {
+      if (old) {
+        console.warn('[nexus] could not update the summary:', err);
+        if (status) status.textContent = "couldn't update, showing the last one";
+        return;
+      }
       wrap.innerHTML = `<div class="news-empty">Summary unavailable (${escapeHtml(err.message)}).</div>`;
       if (status) status.textContent = '';
+      if (typeof onData === 'function') onData(null);
     } finally {
       setControlsBusy(false);
     }
   }
 
   window.renderAISummary = function renderAISummary(args) {
-    _lastArgs = { kind: args.kind, key: args.key, onData: args.onData };
+    _lastArgs = { kind: args.kind, key: args.key, onData: args.onData, onArticles: args.onArticles };
     return runSummary(args);
   };
 

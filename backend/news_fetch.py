@@ -35,6 +35,8 @@ import psycopg2
 import psycopg2.extras
 import trafilatura
 
+from scraper.symbols import to_yahoo_symbol
+
 
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "")
 FINNHUB_LOOKBACK_DAYS = int(os.getenv("FINNHUB_LOOKBACK_DAYS", "7"))
@@ -72,6 +74,9 @@ PARALLEL_REDIRECT_WORKERS = 4
 
 ARTICLE_BODY_CACHE_TTL = timedelta(hours=24)
 
+# Only the best articles are downloaded: this many for each one we keep.
+CANDIDATES_PER_ARTICLE = 2
+
 
 # ─────────────────────────── source: yfinance ─────────────────────────────
 
@@ -81,7 +86,7 @@ def fetch_yfinance(ticker: str) -> list[dict]:
     except Exception:
         return []
     try:
-        items = yf.Ticker(ticker).news or []
+        items = yf.Ticker(to_yahoo_symbol(ticker)).news or []
     except Exception as e:
         print(f"[news] yfinance failed for {ticker}: {e}")
         return []
@@ -214,25 +219,61 @@ def merge_dedupe(*lists: list[dict]) -> list[dict]:
     return list(seen.values())
 
 
+# Words that end a company's name but say nothing about it.
+_LEGAL_WORDS = frozenset(
+    "ag co company corp corporation group holding holdings inc incorporated limited llc lp ltd nv plc sa se spa".split()
+)
+# First words that many companies share, so they don't identify one.
+_COMMON_FIRST_WORDS = frozenset(
+    "advanced allied american applied atlantic bank canadian capital central china digital eastern energy "
+    "federal financial first general global great green health home international japan korea life national new "
+    "north northern pacific public royal south southern standard summit superior trans union united universal us "
+    "western world".split()
+)
+
+
+def _name_words(company_name: str) -> list[str]:
+    """"The Coca-Cola Company" becomes ["Coca-Cola"], "Tesla, Inc." becomes ["Tesla"]."""
+    words = [w.strip(".,()") for w in company_name.split()]
+    words = [w for w in words if w]
+    if words and words[0].lower() == "the":
+        words = words[1:]
+    while len(words) > 1 and words[-1].lower().replace(".", "") in _LEGAL_WORDS | {"&", "and"}:
+        words.pop()
+    return words
+
+
+def _has_word(word: str, text: str) -> bool:
+    return re.search(rf"(?<![\w.]){re.escape(word)}(?![\w])", text) is not None
+
+
+def mentions_company(text: str, ticker: str, company_name: str | None) -> bool:
+    """True when the text names the company or its ticker."""
+    if not text:
+        return False
+    # Capitals matter: "ON" is a company, "on" is not. One letter needs a sign
+    # that it is a ticker: "$F", "(F)" or "NYSE: F".
+    if len(ticker) == 1:
+        if re.search(rf"(?:\$|\(|: ?){re.escape(ticker)}\b", text):
+            return True
+    elif _has_word(ticker, text) or _has_word(ticker.replace("-", "."), text):
+        return True
+    words = _name_words(company_name or "")
+    if not words:
+        return False
+    if len(words) > 1 and _has_word(" ".join(words[:2]).lower(), text.lower()):
+        return True
+    # The first word alone, such as "Tesla" or "JPMorgan", unless it is a common one.
+    first = words[0]
+    return (len(words) == 1 or len(first) >= 4) and first.lower() not in _COMMON_FIRST_WORDS and _has_word(first, text)
+
+
 def is_on_topic(article: dict, ticker: str, company_name: str | None) -> bool:
     """Article must mention the ticker symbol or the company name somewhere
     in title/blurb/body. Blocks the ~23% of returned items that name the
     ticker only in a 'related symbols' list."""
-    parts = [article.get("title", ""), article.get("blurb", ""), article.get("body", "")]
-    text = " ".join(parts).lower()
-    if not text.strip():
-        return False
-    if re.search(rf"\b{re.escape(ticker.lower())}\b", text):
-        return True
-    if company_name:
-        # Match the head word of a multi-word name too (e.g. "JPMorgan" for
-        # "JPMorgan Chase & Co"). Cheap and effective.
-        head = company_name.split()[0].lower()
-        if len(head) >= 4 and head in text:
-            return True
-        if company_name.lower() in text:
-            return True
-    return False
+    return any(mentions_company(article.get(part) or "", ticker, company_name)
+               for part in ("title", "blurb", "body"))
 
 
 # ─────────────────────────── redirect resolution ──────────────────────────
@@ -279,7 +320,7 @@ def resolve_redirects(articles: list[dict]) -> list[dict]:
 
 def _host_of(url: str) -> str:
     try:
-        return urllib.parse.urlparse(url).netloc.lower().lstrip("www.").replace("www.", "")
+        return urllib.parse.urlparse(url).netloc.lower().removeprefix("www.")
     except Exception:
         return ""
 
@@ -444,19 +485,9 @@ def _score(a: dict) -> float:
     body_bonus = 0.20 if a.get("body_status") == "ok" else 0.0
 
     # Title mention is a stronger on-topic signal than body mention.
-    # Match either the ticker symbol OR the company name's head word
-    # (≥4 chars). Without the name fallback, "Nvidia trades at half AMD's
-    # multiple" got the +0.15 for AMD but not NVDA, ranking it out of
-    # NVDA's top-12 even though it clearly concerns both.
-    title = (a.get("title") or "").lower()
-    tk = (a.get("ticker") or "").lower()
-    name = (a.get("company_name") or "").lower()
-    head = name.split()[0] if name else ""
-    title_bonus = 0.0
-    if tk and re.search(rf"\b{re.escape(tk)}\b", title):
-        title_bonus = 0.15
-    elif head and len(head) >= 4 and re.search(rf"\b{re.escape(head)}\b", title):
-        title_bonus = 0.15
+    ticker = a.get("ticker") or ""
+    in_title = bool(ticker) and mentions_company(a.get("title") or "", ticker, a.get("company_name"))
+    title_bonus = 0.15 if in_title else 0.0
 
     return 0.45 * trust + 0.30 * fresh + body_bonus + title_bonus
 
@@ -493,8 +524,8 @@ def get_articles_for_ticker(
         (curated_top_k, all_urls, all_titles)
         - curated_top_k: the ranked list capped at top_k. What we send
           to Claude.
-        - all_urls: every post-resolution URL this ticker's news pipeline
-          surfaced (after on-topic + resolve + dedup, BEFORE the body-
+        - all_urls: the post-resolution URL of every candidate article
+          (after on-topic + ranking + resolve + dedup, BEFORE the body-
           fetch / blacklist filter). Captured early so source-tracking
           isn't gated on the final filter dropping articles for unrelated
           reasons (e.g. publisher in the body-fetch blacklist).
@@ -521,20 +552,22 @@ def get_articles_for_ticker(
     if not pre and merged:
         pre = merged
 
+    # Titles of everything found, to see which companies share a story.
+    all_titles = {normalize_title(a.get("title") or "") for a in pre} - {""}
+
+    pre = rank_articles(pre, top_k * CANDIDATES_PER_ARTICLE)
     pre = resolve_redirects(pre)
     # Re-dedupe after resolution: yfinance + Finnhub often point at the same
     # finance.yahoo.com canonical URL.
     pre = merge_dedupe(pre)
 
-    # Capture the full URL + title set for cross-ticker source tracking.
+    # Capture the URL set for cross-ticker source tracking.
     # We snapshot here — post-resolution + dedup, but BEFORE the body-
     # fetch filter drops things for blacklisted publishers / short blurbs.
     # An article may not survive into THIS ticker's curated list, yet
     # still be a valid attribution signal when another constituent's
     # pipeline kept it.
     all_urls = {a["url"] for a in pre if a.get("url")}
-    all_titles = {normalize_title(a.get("title") or "") for a in pre}
-    all_titles.discard("")
 
     pre = fetch_bodies(conn, pre)
 

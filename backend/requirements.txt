@@ -1,7 +1,7 @@
 flask
 flask-cors
 psycopg2-binary
-yfinance
+yfinance>=1.9.0  # 1.2.0 can no longer get news from Yahoo
 pandas
 requests
 curl_cffi

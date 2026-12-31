@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 import psycopg2
@@ -386,6 +387,10 @@ from summarize import summarize_news, summarize_track_news
 _articles_cache: dict[str, tuple[float, list[dict], set[str], set[str]]] = {}
 ARTICLES_CACHE_TTL = 5 * 60
 
+# One lock per name, so two requests never do the same slow work at once in
+# this process. The second one waits, then finds the first one's result.
+_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+
 
 def _company_name(ticker: str) -> str | None:
     try:
@@ -402,16 +407,17 @@ def _company_name(ticker: str) -> str | None:
 def _get_articles_payload(ticker: str) -> tuple[list[dict], set[str], set[str]]:
     """Cache-aware wrapper around get_articles_for_ticker. Returns
     (curated, all_urls, all_titles)."""
-    hit = _articles_cache.get(ticker)
-    if hit and (time.time() - hit[0]) < ARTICLES_CACHE_TTL:
-        return hit[1], hit[2], hit[3]
-    name = _company_name(ticker)
-    with get_conn() as conn:
-        curated, all_urls, all_titles = get_articles_for_ticker(
-            conn, ticker, name, top_k=12,
-        )
-    _articles_cache[ticker] = (time.time(), curated, all_urls, all_titles)
-    return curated, all_urls, all_titles
+    with _locks[f"news:{ticker}"]:
+        hit = _articles_cache.get(ticker)
+        if hit and (time.time() - hit[0]) < ARTICLES_CACHE_TTL:
+            return hit[1], hit[2], hit[3]
+        name = _company_name(ticker)
+        with get_conn() as conn:
+            curated, all_urls, all_titles = get_articles_for_ticker(
+                conn, ticker, name, top_k=12,
+            )
+        _articles_cache[ticker] = (time.time(), curated, all_urls, all_titles)
+        return curated, all_urls, all_titles
 
 
 def get_curated_articles(ticker: str) -> list[dict]:
@@ -510,9 +516,8 @@ def get_track_news(slug):
 #
 # Design notes:
 #   - POST so browser link-prefetch / prerender doesn't trigger an API call
-#   - Postgres-backed cache (news_summaries) with content-addressable key
-#     (ticker, articles_hash). Hit iff the curated URL set is unchanged —
-#     no time-based regeneration. Force-refresh with ?force=1.
+#   - Saved in Postgres (news_summaries). The newest one is used until someone
+#     asks for a new one with ?force=1. The page does that after a day.
 #   - sources[].index is 1-based; bullet.source_indices reference it.
 #     Frontend maps index → news-card-<index-1> for click-to-scroll.
 
@@ -542,6 +547,40 @@ def _summary_cache_get(ticker: str) -> dict | None:
     }
 
 
+# A refresh within this time returns the saved summary. Each new one costs money.
+SUMMARY_MIN_AGE_S = 15 * 60
+# A company headline older than this is not used in a track summary.
+SUMMARY_MAX_AGE_S = 24 * 60 * 60
+
+
+def _younger_than(summary: dict | None, seconds: int) -> bool:
+    if not summary or not summary.get("generated_at"):
+        return False
+    made = datetime.fromisoformat(summary["generated_at"])
+    return (datetime.now(timezone.utc) - made).total_seconds() < seconds
+
+
+def _saved_summary(key: str, force: bool) -> dict | None:
+    """The saved summary, or None when a new one must be made."""
+    saved = _summary_cache_get(key)
+    if saved is None or (force and not _younger_than(saved, SUMMARY_MIN_AGE_S)):
+        return None
+    return {**saved, "cached": True, "used_articles": len(saved.get("sources") or [])}
+
+
+def _finish_summary(key: str, articles: list[dict], payload: dict) -> dict:
+    """Save a new summary, unless it is empty or was cut off, and add the page's fields."""
+    complete = payload.pop("complete", False)
+    if complete and payload["headline"]:
+        _summary_cache_put(key, articles_hash(articles), payload)
+    return {**payload, "generated_at": datetime.now(timezone.utc).isoformat(),
+            "cached": False, "used_articles": len(payload["sources"])}
+
+
+EMPTY_SUMMARY = {"headline": "", "bullets": [], "sources": [], "model": None,
+                 "generated_at": None, "cached": False, "used_articles": 0}
+
+
 def _summary_cache_put(ticker: str, ahash: str, payload: dict) -> None:
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -568,54 +607,19 @@ def _summary_cache_put(ticker: str, ahash: str, payload: dict) -> None:
         conn.commit()
 
 
-def _build_summary_payload(
-    ticker: str,
-    company_name: str | None,
-    articles: list[dict],
-    force: bool,
-) -> dict:
-    """Single source of truth for /companies/<t>/summary and the per-company
-    contribution to /tracks/<slug>/summary.
-
-    Cache rule (mirrors the track flow):
-      - Look up the most recent cached summary for `ticker`. Hit → return.
-      - Miss → fetch articles → call Claude → write a new row.
-      - force=1 (refresh button) skips the lookup.
-    """
-    if not force:
-        hit = _summary_cache_get(ticker)
-        if hit:
-            return {**hit, "cached": True,
-                    "used_articles": len(hit.get("sources") or [])}
-
-    if not articles:
-        return {
-            "headline": "",
-            "bullets": [],
-            "sources": [],
-            "model": None,
-            "generated_at": None,
-            "cached": False,
-            "used_articles": 0,
-        }
-
-    payload = summarize_news(ticker, company_name or ticker, articles)
-    if payload.get("headline"):
-        _summary_cache_put(ticker, articles_hash(articles), payload)
-    payload["generated_at"] = datetime.utcnow().replace(
-        tzinfo=timezone.utc).isoformat()
-    payload["cached"] = False
-    payload["used_articles"] = len(payload["sources"])
-    return payload
-
-
 @api.route("/companies/<ticker>/summary", methods=["POST"])
 def get_company_summary(ticker):
     ticker = ticker.upper().strip()
     force = request.args.get("force", "").lower() in ("1", "true", "yes")
-    articles = get_curated_articles(ticker)
-    name = _company_name(ticker)
-    return jsonify(_build_summary_payload(ticker, name, articles, force))
+    with _locks[f"summary:{ticker}"]:
+        saved = _saved_summary(ticker, force)  # before the news search, which is slow
+        if saved:
+            return jsonify(saved)
+        articles = get_curated_articles(ticker)
+        if not articles:
+            return jsonify(EMPTY_SUMMARY)
+        payload = summarize_news(ticker, _company_name(ticker) or ticker, articles)
+        return jsonify(_finish_summary(ticker, articles, payload))
 
 
 # ── Track summary parameters ─────────────────────────────────────────────
@@ -627,24 +631,23 @@ TRACK_DIVERSITY_FLOOR = 4
 TRACK_POOL_CAP = 25
 # Per-track number of constituents we summarize (top-N by market cap).
 TRACK_TOP_CONSTITUENTS = 7
+PING_EVERY_S = 10
 
 
-def _ensure_company_summary(ticker: str, company_name: str | None) -> dict:
-    """Get-or-make the per-company summary row. Used by the track endpoint
-    to populate the scaffold. Returns the same shape as
-    `_build_summary_payload(force=False)` — but writes the row even on
-    a cold call so subsequent track lookups (and the company page itself)
-    are free."""
-    cached = _summary_cache_get(ticker)
-    articles = get_curated_articles(ticker)
-    if cached:
-        return {**cached, "articles": articles}
-    if not articles:
-        return {"headline": "", "bullets": [], "sources": [], "articles": []}
-    payload = summarize_news(ticker, company_name or ticker, articles)
-    if payload.get("headline"):
-        _summary_cache_put(ticker, articles_hash(articles), payload)
-    return {**payload, "articles": articles}
+def _track_company(ticker: str) -> dict:
+    """One company's part of a track summary: its articles and a one-line view.
+
+    The line is the company's saved AI headline when that is from today, else
+    its top news titles. It never makes a new AI summary: the track summary
+    reads the full articles anyway.
+    """
+    articles, urls, titles = _get_articles_payload(ticker)
+    saved = _summary_cache_get(ticker)
+    if _younger_than(saved, SUMMARY_MAX_AGE_S):
+        headline = saved["headline"]
+    else:
+        headline = "; ".join(a["title"] for a in articles[:2])
+    return {"articles": articles, "urls": urls, "titles": titles, "headline": headline}
 
 
 def _pool_track_articles(
@@ -698,13 +701,15 @@ def _pool_track_articles(
     pooled: list[dict] = []
 
     # Floor pass — every constituent gets up to TRACK_DIVERSITY_FLOOR
-    # of their top-ranked articles in the pool.
+    # of their top-ranked articles in the pool. With many constituents the
+    # floor is lower, so the last one still fits under the cap.
+    floor = min(TRACK_DIVERSITY_FLOOR, TRACK_POOL_CAP // max(1, len(per_company)))
     for ticker, articles in per_company.items():
         kept = 0
         for a in articles:
             if a["url"] in seen:
                 continue
-            if kept >= TRACK_DIVERSITY_FLOOR:
+            if kept >= floor:
                 break
             tagged = {**a, "ticker": ticker}
             seen.add(a["url"])
@@ -770,12 +775,11 @@ def get_track_summary(slug):
 
     Pipeline (Option C):
       1. Resolve constituents (top-N by market cap).
-      2. For each, fetch articles + get-or-make the per-company headline.
-         Parallel (max 4 workers) to fit inside the gunicorn timeout.
-      3. Pool articles globally with a diversity floor (≥4/constituent).
+      2. For each, fetch articles and a one-line view. Parallel (max 4).
+      3. Pool articles globally with a diversity floor (up to 4/constituent).
       4. One Claude call with track-specific prompt + tool. Returns
          { headline, bullets[{ tickers, text, source_indices }], sources }.
-      5. Cache by (track_slug, articles_hash) — permanent, content-addr.
+      5. Save it. The page asks for a new one after a day.
     """
     force = request.args.get("force", "").lower() in ("1", "true", "yes")
     stream = request.args.get("stream", "").lower() in ("1", "true", "yes")
@@ -795,7 +799,7 @@ def get_track_summary(slug):
 
     # Non-streaming path: drain the generator and return the final 'done'
     # event's payload as a regular JSON response.
-    final = None
+    final = EMPTY_SUMMARY
     for line in _stream_track_summary(slug, track_name, constituents, force):
         try:
             evt = json.loads(line.strip())
@@ -803,10 +807,7 @@ def get_track_summary(slug):
             continue
         if evt.get("type") == "done":
             final = evt.get("data")
-    return jsonify(final or {
-        "headline": "", "bullets": [], "sources": [], "model": None,
-        "generated_at": None, "cached": False, "used_articles": 0,
-    })
+    return jsonify(final)
 
 
 def _stream_track_summary(slug: str, track_name: str,
@@ -814,12 +815,13 @@ def _stream_track_summary(slug: str, track_name: str,
     """Generator yielding NDJSON lines. Event types:
         - meta:    initial track info + constituent list
         - cached:  fast path — cache hit, payload follows in 'done'
-        - company: a sub-summary completed (ticker, headline)
-        - synth:   about to call the track-level Claude
+        - company: one company's news is in (ticker, headline)
+        - synth:   about to call the track-level Claude; has the news cards
+        - ping:    nothing new; stops proxies from closing a quiet connection
         - done:    final payload
         - error:   string description; client should fail open
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
     def emit(obj):
         return json.dumps(obj, default=str) + "\n"
@@ -837,87 +839,63 @@ def _stream_track_summary(slug: str, track_name: str,
         "constituents": [c["ticker"] for c in constituents],
     })
 
-    # Fast path: any cached summary for this track wins. Indefinite TTL
-    # — frontend's 24h auto-regen handles staleness, and force=1 (the
-    # refresh button) is the only thing that should bypass this.
+    # Fast path: a saved summary. The page asks for a new one (force=1) after a day.
     cache_key = f"track:{slug}"
-    if not force:
-        cached = _summary_cache_get(cache_key)
-        if cached:
-            yield emit({"type": "cached"})
-            yield emit({"type": "done", "data": {
-                **cached, "cached": True,
-                "used_articles": len(cached.get("sources") or []),
-            }})
-            return
+    saved = _saved_summary(cache_key, force)
+    if saved:
+        yield emit({"type": "cached"})
+        yield emit({"type": "done", "data": saved})
+        return
 
-    # Cold (or force=1): run the full pipeline. Per-company sub-summaries
-    # are individually cached, so on a cold-track-but-warm-companies path
-    # most of the per-ticker fan-out is free — only the track-level
-    # Claude call has to do real work.
-    per_company_articles: dict[str, list[dict]] = {}
-    scaffold: dict[str, str] = {}
-    try:
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            futures = {
-                ex.submit(_ensure_company_summary, c["ticker"], c["name"]): c
-                for c in constituents
-            }
-            for fut in as_completed(futures):
-                c = futures[fut]
+    companies: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        pending = {ex.submit(_track_company, c["ticker"]): c for c in constituents}
+        while pending:
+            finished, _ = wait(pending, timeout=PING_EVERY_S, return_when=FIRST_COMPLETED)
+            if not finished:
+                yield emit({"type": "ping"})
+            for fut in finished:
+                c = pending.pop(fut)
                 try:
-                    sub = fut.result()
+                    part = fut.result()
                 except Exception as e:
-                    print(f"[track-summary] sub failed for {c['ticker']}: {e}")
-                    sub = {"articles": [], "headline": ""}
-                per_company_articles[c["ticker"]] = sub.get("articles", [])
-                scaffold[c["ticker"]] = sub.get("headline") or ""
+                    print(f"[track-summary] news failed for {c['ticker']}: {e}")
+                    part = {"articles": [], "urls": set(), "titles": set(), "headline": ""}
+                companies[c["ticker"]] = part
                 yield emit({
                     "type": "company",
                     "ticker": c["ticker"],
                     "name": c.get("name") or c["ticker"],
-                    "headline": scaffold[c["ticker"]],
-                    "article_count": len(per_company_articles[c["ticker"]]),
+                    "headline": part["headline"],
+                    "article_count": len(part["articles"]),
                 })
-    except Exception as e:
-        yield emit({"type": "error", "message": f"sub-summary stage: {e}"})
-        return
 
-    # Pull the full per-ticker URL + title sets from the same Layer B
-    # cache that _ensure_company_summary just populated — no extra
-    # network work.
-    all_urls = {
-        c["ticker"]: get_all_article_urls(c["ticker"]) for c in constituents
-    }
-    all_titles = {
-        c["ticker"]: get_all_article_titles(c["ticker"]) for c in constituents
-    }
-    pooled = _pool_track_articles(
-        per_company_articles, all_urls, all_titles,
-    )
-    if not pooled:
-        yield emit({"type": "done", "data": {
-            "headline": "", "bullets": [], "sources": [], "model": None,
-            "generated_at": None, "cached": False, "used_articles": 0,
-        }})
-        return
+        # Largest company first, not the one whose news came in first.
+        parts = {c["ticker"]: companies[c["ticker"]] for c in constituents}
+        pooled = _pool_track_articles(*({t: p[k] for t, p in parts.items()} for k in ("articles", "urls", "titles")))
+        if not pooled:
+            yield emit({"type": "done", "data": EMPTY_SUMMARY})
+            return
 
-    yield emit({"type": "synth", "pool_size": len(pooled)})
+        yield emit({"type": "synth", "pool_size": len(pooled),
+                    "articles": [article_to_card(a, i) for i, a in enumerate(pooled, 1)]})
+        headlines = {t: p["headline"] for t, p in parts.items()}
 
+        def make() -> dict:
+            with _locks[f"summary:{cache_key}"]:
+                # Someone else may have made it while this request waited.
+                return _saved_summary(cache_key, force) or _finish_summary(
+                    cache_key, pooled, summarize_track_news(track_name, constituents, headlines, pooled))
+
+        answer = ex.submit(make)
+        while not wait([answer], timeout=PING_EVERY_S).done:
+            yield emit({"type": "ping"})
     try:
-        payload = summarize_track_news(
-            track_name, constituents, scaffold, pooled,
-        )
+        payload = answer.result()
     except Exception as e:
-        yield emit({"type": "error", "message": f"synth stage: {e}"})
+        print(f"[track-summary] {slug} failed: {e}")
+        yield emit({"type": "error", "message": "the AI service did not answer"})
         return
-
-    if payload.get("headline"):
-        _summary_cache_put(cache_key, articles_hash(pooled), payload)
-    payload["generated_at"] = datetime.utcnow().replace(
-        tzinfo=timezone.utc).isoformat()
-    payload["cached"] = False
-    payload["used_articles"] = len(payload.get("sources") or [])
     yield emit({"type": "done", "data": payload})
 
 
@@ -947,7 +925,7 @@ def _live_usd(amount, currency: str | None) -> float | None:
 def get_company_live(ticker):
     """Pull a fresh quote from Yahoo Finance via yfinance."""
     try:
-        t = yf.Ticker(ticker.upper())
+        t = yf.Ticker(to_yahoo_symbol(ticker))
         info = t.info
     except Exception as e:
         return jsonify({"error": f"yahoo fetch failed: {e}"}), 502

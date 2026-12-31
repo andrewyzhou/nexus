@@ -45,23 +45,43 @@ async function init() {
 
   document.getElementById('stock-title').textContent = ticker;
 
-  const [liveRes, newsRes, dbRes] = await Promise.allSettled([
-    fetch(`${API_BASE}/companies/${ticker}/live`).then(r => r.ok ? r.json() : Promise.reject(r.status)),
-    fetch(`${API_BASE}/companies/${ticker}/news`).then(r => r.ok ? r.json() : []),
-    fetch(`${API_BASE}/companies/${ticker}`).then(r => r.ok ? r.json() : null),
-  ]);
-
-  if (liveRes.status === 'fulfilled') {
-    renderStock(liveRes.value, dbRes.status === 'fulfilled' ? dbRes.value : null);
-  } else {
-    document.getElementById('stock-description').textContent =
-      `Backend unreachable or unknown ticker (${liveRes.reason}). Is main.py running?`;
-  }
-
-  stockNewsItems = newsRes.status === 'fulfilled' ? newsRes.value : [];
-  renderNews(stockNewsItems);
+  // News and the chart don't wait for the price, and the price doesn't wait for them.
   loadSummary();
   renderChart(ticker);
+
+  const getJSON = path => fetch(`${API_BASE}/companies/${encodeURIComponent(ticker)}${path}`)
+    .then(r => r.ok ? r.json() : Promise.reject(r.status));
+  const live = getJSON('/live').then(data => ({ data }), error => ({ error }));
+
+  // Last night's data is quick to get. Show it until the live data comes in.
+  const saved = await getJSON('').catch(() => null);
+  if (saved) renderStock(fromSaved(saved), saved);
+
+  const { data, error } = await live;
+  if (data) {
+    renderStock(data, saved);
+  } else if (saved) {
+    document.getElementById('stock-meta-change').textContent = 'last saved price';
+  } else {
+    document.getElementById('stock-description').textContent = error === 404
+      ? `We couldn't find ${ticker}.`
+      : "We couldn't load this company. Please try again in a minute.";
+  }
+}
+
+// The saved company, with the field names of the live data.
+function fromSaved(c) {
+  return {
+    ticker: c.ticker, companyName: c.name, description: c.description, sector: c.sector,
+    website: c.website, price: c.price, currency: c.currency, marketCap: c.market_cap,
+    trailingPE: c.pe_ratio, trailingEPS: c.eps, fullTimeEmployees: c.employees,
+  };
+}
+
+async function loadNews() {
+  const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(ticker)}/news`).catch(() => null);
+  stockNewsItems = res && res.ok ? await res.json() : [];
+  renderNews(stockNewsItems);
 }
 
 function loadSummary() {
@@ -70,15 +90,13 @@ function loadSummary() {
     kind: 'company',
     key: ticker,
     onData(data) {
-      if (!data) return;
-      // The summary's `sources` IS the canonical news list — citation
-      // indices are 1-based positions into it. Render news cards from
-      // here so [N] always lands on the right card, regardless of any
-      // divergence between this client's earlier /news call and the
-      // article set Claude was actually run against.
-      if (Array.isArray(data.sources) && data.sources.length) {
-        stockNewsItems = data.sources;
+      if (!data) {
+        if (!stockNewsItems.length) loadNews();   // the summary failed
+        return;
       }
+      // The summary's `sources` IS the news list: its [N] links are 1-based
+      // positions in it. So [N] always lands on the right card.
+      stockNewsItems = data.sources || [];
       const cited = new Set();
       for (const b of (data.bullets || [])) {
         for (const i of (b.source_indices || [])) cited.add(i - 1);

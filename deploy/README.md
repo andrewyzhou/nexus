@@ -132,6 +132,16 @@ sudo systemctl restart nexus                  # ~1s downtime
 
 For schema changes, run `python backend/db/init.py` first (it's idempotent).
 
+Neither way installs changes to `nexus.service` or `nginx-nexus.conf`. When one
+of those changes, install it by hand:
+
+```bash
+sudo cp deploy/nexus.service /etc/systemd/system/nexus.service
+sudo systemctl daemon-reload && sudo systemctl restart nexus
+# nginx: paste the changed lines into /etc/nginx/sites-available/iseefin, then
+sudo nginx -t && sudo systemctl reload nginx
+```
+
 ---
 
 ## CI/CD deploy (one-time setup)

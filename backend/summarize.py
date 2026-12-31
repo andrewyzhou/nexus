@@ -58,7 +58,8 @@ def _client():
         return None
     try:
         import anthropic
-        _anthropic = anthropic.Anthropic(api_key=key)
+        # The library waits 10 minutes by default. Nobody waits that long for a page.
+        _anthropic = anthropic.Anthropic(api_key=key, timeout=60.0, max_retries=1)
     except Exception as e:
         print(f"[summarize] anthropic init failed: {e}")
         _anthropic = None
@@ -66,6 +67,41 @@ def _client():
 
 
 MODEL = "claude-haiku-4-5-20251001"
+
+
+def _ask(client, tool: dict, system: str, user: str, max_tokens: int, label: str) -> tuple[dict, bool]:
+    """Ask Claude to fill in the tool. Returns (its input, True when the answer is complete)."""
+    msg = client.messages.create(
+        model=MODEL,
+        max_tokens=max_tokens,
+        tools=[tool],
+        tool_choice={"type": "tool", "name": tool["name"]},
+        system=system,
+        messages=[{"role": "user", "content": user}],
+    )
+    answer = next((b.input for b in msg.content if b.type == "tool_use"), None) or {}
+    complete = msg.stop_reason != "max_tokens"
+    used = msg.usage
+    cost = (used.input_tokens * 1 + used.output_tokens * 5) / 1_000_000
+    print(f"[summary] {label} input={used.input_tokens} output={used.output_tokens} "
+          f"stop={msg.stop_reason} cost=${cost:.4f}")
+    return answer, complete
+
+
+def _parse_bullets(answer: dict, article_count: int, label: str) -> list[dict]:
+    """Keep every bullet that has text. Sources can be empty: then the page shows no [N]."""
+    raw = _coerce_list(answer.get("bullets"))
+    bullets = []
+    for b in raw:
+        text = (b.get("text") or "").strip() if isinstance(b, dict) else ""
+        if text:
+            bullets.append({**b, "text": text, "source_indices": [
+                int(x) for x in _coerce_list(b.get("source_indices"))
+                if isinstance(x, (int, float)) and 1 <= int(x) <= article_count
+            ]})
+    if raw and not bullets:
+        print(f"[summary] WARN {label}: dropped all {len(raw)} bullets, raw: {raw!r}")
+    return bullets
 
 
 def _source_card(a: dict, idx: int) -> dict:
@@ -207,62 +243,15 @@ def summarize_news(
 
     user_msg = _build_user_message(ticker, company_name or ticker, articles)
 
-    msg = client.messages.create(
-        model=MODEL,
-        max_tokens=900,
-        tools=[TOOL],
-        tool_choice={"type": "tool", "name": "render_news_summary"},
-        system=SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": user_msg}],
-    )
-
-    headline, bullets = "", []
-    for block in msg.content:
-        btype = getattr(block, "type", None) or (
-            block.get("type") if isinstance(block, dict) else None
-        )
-        if btype != "tool_use":
-            continue
-        inp = getattr(block, "input", None) or (
-            block.get("input") if isinstance(block, dict) else {}
-        )
-        headline = (inp or {}).get("headline", "") or ""
-        raw_bullets = _coerce_list((inp or {}).get("bullets"))
-        # Lenient: require only `text`. Empty source_indices is fine —
-        # the frontend just shows no [N] pills on that bullet.
-        dropped_no_text = 0
-        for b in raw_bullets:
-            if not isinstance(b, dict):
-                continue
-            text = (b.get("text") or "").strip()
-            if not text:
-                dropped_no_text += 1
-                continue
-            indices = [
-                int(x) for x in _coerce_list(b.get("source_indices"))
-                if isinstance(x, (int, float)) and 1 <= int(x) <= len(articles)
-            ]
-            bullets.append({"text": text, "source_indices": indices})
-        if raw_bullets and not bullets:
-            print(f"[summary] WARN dropped all {len(raw_bullets)} bullets "
-                  f"(text:{dropped_no_text}) — raw: {raw_bullets!r}")
-
-    try:
-        usage = msg.usage
-        in_tok = getattr(usage, "input_tokens", 0)
-        out_tok = getattr(usage, "output_tokens", 0)
-        cost = (in_tok * 1 + out_tok * 5) / 1_000_000
-        stop = getattr(msg, "stop_reason", "?")
-        print(f"[summary] ticker={ticker} articles={len(articles)} "
-              f"input={in_tok} output={out_tok} stop={stop} cost=${cost:.4f}")
-    except Exception:
-        pass
-
+    answer, complete = _ask(client, TOOL, SYSTEM_PROMPT, user_msg, 2000, f"ticker={ticker} articles={len(articles)}")
+    bullets = [{"text": b["text"], "source_indices": b["source_indices"]}
+               for b in _parse_bullets(answer, len(articles), ticker)]
     return {
-        "headline": headline.strip(),
+        "headline": (answer.get("headline") or "").strip(),
         "bullets": bullets,
         "sources": sources,
         "model": MODEL,
+        "complete": complete,
     }
 
 
@@ -430,79 +419,18 @@ def summarize_track_news(
 
     user_msg = _build_track_user_message(track_name, constituents, scaffold, articles)
 
-    msg = client.messages.create(
-        model=MODEL,
-        # 1200 was hitting the cap on rich tracks (7 constituents × 4-7
-        # bullets each with bold spans + multi-source citations). Capping
-        # forces Claude into edge behaviors — e.g. emitting `bullets` as
-        # a JSON-encoded string rather than a parsed array — which our
-        # parser silently dropped. 2000 gives ~30% headroom; cost delta
-        # at $5/Mtok output is fractions of a cent per cold call.
-        max_tokens=2000,
-        tools=[TRACK_TOOL],
-        tool_choice={"type": "tool", "name": "render_track_summary"},
-        system=TRACK_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": user_msg}],
-    )
-
-    headline, bullets = "", []
-    for block in msg.content:
-        btype = getattr(block, "type", None) or (
-            block.get("type") if isinstance(block, dict) else None
-        )
-        if btype != "tool_use":
-            continue
-        inp = getattr(block, "input", None) or (
-            block.get("input") if isinstance(block, dict) else {}
-        )
-        headline = (inp or {}).get("headline", "") or ""
-        raw_bullets = _coerce_list((inp or {}).get("bullets"))
-        # Lenient validation: keep the bullet as long as it has text.
-        # source_indices can validly be empty (frontend just shows no [N]
-        # pills), and tickers can be empty too (no ticker prefix). The
-        # earlier strict AND-of-three filter dropped every bullet for the
-        # Medical Devices - Major track because Claude returned tickers
-        # outside the constituent set.
-        dropped_no_text = 0
-        for b in raw_bullets:
-            if not isinstance(b, dict):
-                continue
-            text = (b.get("text") or "").strip()
-            if not text:
-                dropped_no_text += 1
-                continue
-            indices = [
-                int(x) for x in _coerce_list(b.get("source_indices"))
-                if isinstance(x, (int, float)) and 1 <= int(x) <= len(articles)
-            ]
-            tickers = [
-                t.upper() for t in _coerce_list(b.get("tickers"))
-                if isinstance(t, str) and t.upper() in valid_tickers
-            ][:3]
-            bullets.append({
-                "tickers": tickers,
-                "text": text,
-                "source_indices": indices,
-            })
-        if raw_bullets and not bullets:
-            print(f"[track-summary] WARN dropped all {len(raw_bullets)} "
-                  f"bullets (text:{dropped_no_text}) — raw: {raw_bullets!r}")
-
-    try:
-        usage = msg.usage
-        in_tok = getattr(usage, "input_tokens", 0)
-        out_tok = getattr(usage, "output_tokens", 0)
-        cost = (in_tok * 1 + out_tok * 5) / 1_000_000
-        stop = getattr(msg, "stop_reason", "?")
-        print(f"[track-summary] track={track_name!r} constituents={len(constituents)} "
-              f"articles={len(articles)} input={in_tok} output={out_tok} "
-              f"stop={stop} cost=${cost:.4f}")
-    except Exception:
-        pass
-
+    label = f"track={track_name!r} constituents={len(constituents)} articles={len(articles)}"
+    answer, complete = _ask(client, TRACK_TOOL, TRACK_SYSTEM_PROMPT, user_msg, 4000, label)
+    bullets = []
+    for b in _parse_bullets(answer, len(articles), track_name):
+        # Claude sometimes names a company outside the track. Keep the bullet without it.
+        tickers = [t.upper() for t in _coerce_list(b.get("tickers"))
+                   if isinstance(t, str) and t.upper() in valid_tickers][:3]
+        bullets.append({"tickers": tickers, "text": b["text"], "source_indices": b["source_indices"]})
     return {
-        "headline": headline.strip(),
+        "headline": (answer.get("headline") or "").strip(),
         "bullets": bullets,
         "sources": sources,
         "model": MODEL,
+        "complete": complete,
     }

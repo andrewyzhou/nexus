@@ -64,13 +64,9 @@ async function init() {
 
   track = await res.json();
   render();
-  // Kick off summary streaming IMMEDIATELY so the user sees the
-  // per-constituent progress shell + ticker rows within ~200ms,
-  // instead of waiting 5-10s for /news to finish (both endpoints
-  // do the same per-ticker fetch work; running them in parallel
-  // surfaces progress to the News Summary card right away).
-  if (slug) loadSummary();
-  loadNews();
+  // The summary brings the news with it, so its [N] links always match the
+  // cards. loadNews() is only for when the summary fails.
+  loadSummary();
 
   document.getElementById('sort-select').addEventListener('change', (e) => {
     sortKey = e.target.value;
@@ -87,19 +83,19 @@ async function loadNews() {
   try {
     const r = await fetch(`${API_BASE}/tracks/${encodeURIComponent(slug)}/news`);
     if (!r.ok) throw new Error(r.status);
-    allNewsItems = await r.json();
-
-    // Tag news items as cited based on their original (pre-sort) index.
-    allNewsItems.forEach((n, idx) => { n._origIndex = idx; });
-
-    buildTickerPills();
-    renderNews();
-    // (loadSummary() is fired up front in init() now — no longer
-    // chained off /news so summary progress isn't blocked on it.)
+    showArticles(await r.json());
   } catch (err) {
     document.getElementById('news-list').innerHTML =
       `<div class="news-empty">News unavailable (${escapeHtml(String(err.message || err))}).</div>`;
   }
+}
+
+// `cited` has the positions in `articles` that the summary refers to.
+function showArticles(articles, cited = new Set()) {
+  citedIndices = cited;
+  allNewsItems = articles.map((a, idx) => ({ ...a, _origIndex: idx, cited: cited.has(idx) }));
+  buildTickerPills();
+  renderNews();
 }
 
 function loadSummary() {
@@ -107,24 +103,17 @@ function loadSummary() {
   window.renderAISummary({
     kind: 'track',
     key: slug,
+    onArticles: showArticles,
     onData(data) {
-      // Replace the news list with the summary's sources — that's the
-      // ground truth for what citation indices refer to. Otherwise a
-      // cached summary's `[N]` can land on the wrong card (or none)
-      // when the per-ticker article set diverges between requests.
-      if (Array.isArray(data.sources) && data.sources.length) {
-        allNewsItems = data.sources.map((s, idx) => ({ ...s, _origIndex: idx }));
-        buildTickerPills();
+      if (!data) {
+        if (!allNewsItems.length) loadNews();
+        return;
       }
       const cited = new Set();
       for (const b of (data.bullets || [])) {
         for (const i of (b.source_indices || [])) cited.add(i - 1);
       }
-      citedIndices = cited;
-      allNewsItems.forEach(n => {
-        n.cited = citedIndices.has(n._origIndex);
-      });
-      renderNews();
+      showArticles(data.sources || [], cited);
     },
   });
 }
@@ -157,6 +146,12 @@ function buildTickerPills() {
   });
 }
 
+// Dates come as text ("2026-12-30T14:00:00Z") or as seconds.
+function publishedAt(item) {
+  const t = typeof item.published === 'number' ? item.published * 1000 : Date.parse(item.published);
+  return Number.isFinite(t) ? t : 0;
+}
+
 function sortedNews() {
   let items = activeTicker === 'all'
     ? [...allNewsItems]
@@ -166,16 +161,11 @@ function sortedNews() {
       });
 
   if (newsSort === 'cited') {
-    items.sort((a, b) => {
-      const aC = !!(a.cited || a.referenced);
-      const bC = !!(b.cited || b.referenced);
-      if (aC !== bC) return bC ? 1 : -1;
-      return (b.published || 0) - (a.published || 0);
-    });
+    items.sort((a, b) => (Number(b.cited) - Number(a.cited)) || (publishedAt(b) - publishedAt(a)));
   } else if (newsSort === 'newest') {
-    items.sort((a, b) => (b.published || 0) - (a.published || 0));
+    items.sort((a, b) => publishedAt(b) - publishedAt(a));
   } else {
-    items.sort((a, b) => (a.published || 0) - (b.published || 0));
+    items.sort((a, b) => publishedAt(a) - publishedAt(b));
   }
   return items;
 }
