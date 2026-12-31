@@ -30,12 +30,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import DATABASE_URL
 from db.init import init_db
 from db.seed import (
-    TRACKS_PATH,
     create_tracks_tables,
     load_investment_tracks,
     safe_float,
     safe_int,
 )
+from db.track_source import BadTracksFile, read_tracks, refresh_tracks_file
 try:
     from db.seed_supplier_subsidary import seed_relationships
 except ModuleNotFoundError:
@@ -52,51 +52,13 @@ from scraper import StockScraper  # noqa: E402
 AI_JSON_DIR = REPO_ROOT / "task5" / "SeleniumAI_Task5" / "final_json"
 
 
-TRACKS_S3_URI = "s3://ipickai-storage/metadata/ticker_track.json"
-
-
-def ensure_tracks_file() -> None:
-    """
-    ticker_track.json is client-private and gitignored. If it's missing,
-    pull it from S3 so the seeder can keep running unattended.
-    Falls through silently if neither the file nor the AWS CLI is available.
-    """
-    if TRACKS_PATH.exists():
-        return
-    print(f"  {TRACKS_PATH.name} missing — attempting download from {TRACKS_S3_URI}")
-    import shutil
-    import subprocess
-    if shutil.which("aws"):
-        try:
-            subprocess.run(["aws", "s3", "cp", TRACKS_S3_URI, str(TRACKS_PATH)], check=True)
-            print(f"  downloaded via aws cli")
-            return
-        except subprocess.CalledProcessError as e:
-            print(f"  aws cli failed: {e} — falling back to boto3")
-    try:
-        import boto3  # type: ignore
-        bucket, key = TRACKS_S3_URI.replace("s3://", "").split("/", 1)
-        boto3.client("s3").download_file(bucket, key, str(TRACKS_PATH))
-        print(f"  downloaded via boto3")
-    except Exception as e:
-        print(f"  ! could not fetch {TRACKS_S3_URI}: {e}")
-        print(
-            "    The bucket is private — you need AWS credentials to auto-download.\n"
-            "    Ask iPick for an IAM key, then run `aws configure`. Alternatively,\n"
-            "    download ticker_track.json manually and drop it at the repo root."
-        )
-
-
-def collect_universe() -> list[str]:
-    """Tickers we want priced: ticker_track.json keys + AI anchors, deduped."""
-    ensure_tracks_file()
+def collect_universe(tracks_file: Path) -> list[str]:
+    """Tickers we want priced: track file keys + AI anchors, deduped."""
     tickers: set[str] = set()
-    if TRACKS_PATH.exists():
-        try:
-            with TRACKS_PATH.open() as f:
-                tickers.update(json.load(f).keys())
-        except Exception as e:
-            print(f"  ! could not parse {TRACKS_PATH}: {e}")
+    try:
+        tickers.update(read_tracks(tracks_file))
+    except BadTracksFile as e:
+        print(f"  ! {e}")
     if AI_JSON_DIR.exists():
         for path in AI_JSON_DIR.glob("*.json"):
             try:
@@ -167,7 +129,9 @@ def main() -> None:
     cursor = conn.cursor()
     create_tracks_tables(cursor)
 
-    tickers = collect_universe()
+    print("Checking for a newer track file...")
+    tracks_file = refresh_tracks_file()
+    tickers = collect_universe(tracks_file)
     cap = int(os.getenv("NEXUS_SEED_LIMIT", "0")) or None
     if cap and len(tickers) > cap:
         print(f"NEXUS_SEED_LIMIT={cap} — capping {len(tickers)} → {cap}")
@@ -187,7 +151,7 @@ def main() -> None:
     psycopg2.extras.execute_values(cursor, INSERT_SQL, rows, page_size=500)
     conn.commit()
 
-    print(f"Linking tracks from {TRACKS_PATH.name}...")
+    print(f"Linking tracks from {tracks_file.name}...")
     unique, linked, missing = load_investment_tracks(cursor)
     conn.commit()
     print(f"  tracks={unique}  links={linked}  unmatched={missing}")

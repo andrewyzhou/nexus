@@ -10,3 +10,4 @@ beautifulsoup4
 trafilatura
 firebase-admin
 anthropic
+boto3

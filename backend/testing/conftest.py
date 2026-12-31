@@ -14,6 +14,10 @@ from db.init import (
     CREATE_RELATIONSHIPS_TABLE, 
     CREATE_TRACKS_TABLE, 
     CREATE_COMPANY_TRACKS_TABLE, 
+    CREATE_ARTICLE_BODIES_TABLE,
+    CREATE_NEWS_SUMMARIES_TABLE,
+    CREATE_USER_RECENT_VIEWS_TABLE,
+    CREATE_USER_SAVED_ITEMS_TABLE,
     CREATE_INDEXES
 )
 
@@ -41,6 +45,10 @@ def _db_schema():
     cursor2.execute(CREATE_RELATIONSHIPS_TABLE)
     cursor2.execute(CREATE_TRACKS_TABLE)
     cursor2.execute(CREATE_COMPANY_TRACKS_TABLE)
+    cursor2.execute(CREATE_ARTICLE_BODIES_TABLE)
+    cursor2.execute(CREATE_NEWS_SUMMARIES_TABLE)
+    cursor2.execute(CREATE_USER_RECENT_VIEWS_TABLE)
+    cursor2.execute(CREATE_USER_SAVED_ITEMS_TABLE)
     for idx_sql in CREATE_INDEXES:
         cursor2.execute(idx_sql)
     conn2.commit()

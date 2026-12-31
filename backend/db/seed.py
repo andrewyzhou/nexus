@@ -1,5 +1,6 @@
 import json
 import psycopg2
+from psycopg2.extras import execute_values
 from pathlib import Path
 import yfinance as yf
 import pandas as pd
@@ -13,14 +14,14 @@ try:
     from db.seed_supplier_subsidary import seed_relationships
 except ModuleNotFoundError:
     from seed_supplier_subsidary import seed_relationships
+try:
+    from db.track_source import BadTracksFile, current_tracks_file, read_tracks
+except ModuleNotFoundError:
+    from track_source import BadTracksFile, current_tracks_file, read_tracks
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TRACKS_CANDIDATES = [
-    REPO_ROOT / "ticker_track_cleaned.json",
-    REPO_ROOT / "investment_tracks.json",
-    REPO_ROOT / "frontend" / "investment_tracks.json",
-]
-TRACKS_PATH = next((p for p in TRACKS_CANDIDATES if p.exists()), TRACKS_CANDIDATES[0])
+# None means "the current track file", see track_source.py.
+TRACKS_PATH = None
 
 import os
 SEED_LIMIT = int(os.getenv("NEXUS_SEED_LIMIT", "0")) or None  # 0 / unset = no cap
@@ -170,70 +171,65 @@ def seed():
     print("=" * 50)
 
 
+def track_slug(name: str) -> str:
+    return "".join(c.lower() if c.isalnum() else "-" for c in name).strip("-")
+
+
 def load_investment_tracks(cursor):
+    """
+    Make the track tables match the track file. Returns (tracks, links, missing).
+
+    The file is the only source: a company that changed track leaves its old
+    one, and a track that left the file is removed. The caller commits, so
+    users see either the old tracks or the new ones, never a mix.
+    """
+    path = TRACKS_PATH or current_tracks_file()
     try:
-        with open(TRACKS_PATH) as f:
-            ticker_tracks = json.load(f)
-    except FileNotFoundError:
-        print(f"Warning: investment_tracks.json not found at {TRACKS_PATH}. Skipping.")
+        ticker_tracks = read_tracks(path)
+    except BadTracksFile as e:
+        print(f"Warning: {e}. Tracks were left as they are.")
         return 0, 0, 0
-    except json.JSONDecodeError as e:
-        print(f"Warning: Could not parse investment_tracks.json: {e}. Skipping.")
-        return 0, 0, 0
+    print(f"Loaded {len(ticker_tracks)} ticker-track mappings from {path.name}")
 
-    print(f"Loaded {len(ticker_tracks)} ticker-track mappings")
+    cursor.execute("SELECT ticker, id FROM companies")
+    company_ids = dict(cursor.fetchall())
+    known = {t: name for t, name in ticker_tracks.items() if t in company_ids}
+    missing = len(ticker_tracks) - len(known)
+    if not known:
+        print("Warning: none of these tickers are in the database. Tracks were left as they are.")
+        return 0, 0, missing
 
-    # Deduplicate track names that map to the same slug (e.g., casing/punctuation differences)
-    # by using the first seen variation as the canonical name for that track.
-    def slugify(name: str) -> str:
-        return "".join(c.lower() if c.isalnum() else "-" for c in name).strip("-")
+    # Names that differ only in case or punctuation are one track. The first wins.
+    names = {}
+    for name in known.values():
+        names.setdefault(track_slug(name), name)
 
-    canon_names = {}
-    normalized_tracks = {}
-    for ticker, original_name in ticker_tracks.items():
-        slug = slugify(original_name)
-        if slug not in canon_names:
-            canon_names[slug] = original_name.strip()
-        normalized_tracks[ticker] = canon_names[slug]
-
-    ticker_tracks = normalized_tracks
-    unique_tracks = set(ticker_tracks.values())
+    # Reuse a track's row when only its spelling changed, so it keeps its description.
+    cursor.execute("SELECT id, name FROM investment_tracks ORDER BY id")
+    rows = cursor.fetchall()
+    exact = {name: track_id for track_id, name in rows}
+    by_slug = {}
+    for track_id, name in rows:
+        by_slug.setdefault(track_slug(name), track_id)
     track_ids = {}
+    for slug, name in names.items():
+        track_id = exact.get(name) or by_slug.get(slug)
+        if track_id is None:
+            cursor.execute("INSERT INTO investment_tracks (name) VALUES (%s) RETURNING id", (name,))
+            track_id = cursor.fetchone()[0]
+        elif name not in exact:
+            cursor.execute("UPDATE investment_tracks SET name = %s WHERE id = %s", (name, track_id))
+        track_ids[slug] = track_id
 
-    for track_name in unique_tracks:
-        cursor.execute(
-            "INSERT INTO investment_tracks (name) VALUES (%s) ON CONFLICT (name) DO NOTHING",
-            (track_name,)
-        )
-        cursor.execute(
-            "SELECT id FROM investment_tracks WHERE name = %s",
-            (track_name,)
-        )
-        track_ids[track_name] = cursor.fetchone()[0]
+    links = [(track_ids[track_slug(name)], company_ids[t]) for t, name in known.items()]
+    cursor.execute("DELETE FROM company_tracks")
+    execute_values(cursor, "INSERT INTO company_tracks (track_id, company_id) VALUES %s", links, page_size=1000)
+    cursor.execute("DELETE FROM investment_tracks WHERE NOT (id = ANY(%s))", (list(track_ids.values()),))
+    removed = cursor.rowcount
 
-    print(f"Inserted {len(unique_tracks)} unique tracks")
-
-    linked = 0
-    skipped_missing = 0
-
-    for ticker, track_name in ticker_tracks.items():
-        cursor.execute("SELECT id FROM companies WHERE ticker = %s", (ticker,))
-        row = cursor.fetchone()
-
-        if row is None:
-            print(f"  Skipping missing ticker: {ticker}")
-            skipped_missing += 1
-            continue
-
-        cursor.execute("""
-            INSERT INTO company_tracks (track_id, company_id)
-            VALUES (%s, %s)
-            ON CONFLICT DO NOTHING
-        """, (track_ids[track_name], row[0]))
-        linked += 1
-
-    print(f"Linked {linked} companies to tracks ({skipped_missing} tickers not found)")
-    return len(unique_tracks), linked, skipped_missing
+    print(f"Linked {len(links)} companies to {len(track_ids)} tracks "
+          f"({missing} tickers not in the database, {removed} old tracks removed)")
+    return len(track_ids), len(links), missing
 
 
 if __name__ == "__main__":

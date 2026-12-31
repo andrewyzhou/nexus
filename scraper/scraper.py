@@ -30,6 +30,11 @@ from threading import Lock
 from curl_cffi import requests as cfreq
 from curl_cffi.requests import AsyncSession
 
+try:
+    from symbols import to_yahoo_symbol
+except ModuleNotFoundError:
+    from scraper.symbols import to_yahoo_symbol
+
 # ten_k_fetch was superseded by the sec_pipeline/ directory setup but this
 # file still references it in the __main__ SEC-dump path. Keep the import
 # optional so `from scraper import StockScraper` works for the hot path
@@ -285,9 +290,8 @@ class StockScraper:
         rate_limiter, ticker: str, retries: int = 2,
     ) -> tuple[str, dict | None]:
         """Fetch a single ticker with rate limiting + concurrency control."""
-        # Yahoo URL-encodes class-share tickers with a hyphen, not a dot.
-        # BRK.B / BF.B / CRD.A / MOG.A all 404 without this normalization.
-        query_ticker = ticker.replace(".", "-")
+        # Share classes need a hyphen (BRK.B 404s), exchange suffixes keep the dot.
+        query_ticker = to_yahoo_symbol(ticker)
 
         async with sem:
             await rate_limiter.acquire()

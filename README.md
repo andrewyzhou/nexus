@@ -281,7 +281,11 @@ scraper.StockScraper      ─┘       │                          │
 - Source: `s3://ipickai-storage/metadata/ticker_track.json`
 - Shape: `{ "TICKER": "Investment Track Name", ... }`
 - ~4342 entries
-- Re-pull when iPick updates the track taxonomy. The seeder reads from this on every run.
+- `seed_prod.py` downloads the newest copy on every run (`backend/db/track_source.py`). It needs read access to the bucket.
+- If the download fails, the file is broken, or it lost more than 20% of its tickers, the last good copy stays.
+- The database then matches the file exactly. A company that changed track leaves the old one, and **track edits made on the admin page are overwritten**.
+- To test with your own file and no download: `NEXUS_TRACKS_FILE=my_tracks.json python3 backend/db/seed_prod.py`
+- To accept a much smaller file: `NEXUS_TRACKS_ALLOW_SHRINK=1`
 
 ### `scraper/scraper.py` — `StockScraper`
 
