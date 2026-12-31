@@ -215,7 +215,7 @@ nexus/
 │   ├── track.css                      ← track + stock page layout
 │   ├── theme.css                      ← light theme overrides
 │   ├── ipick-logo.png                 ← header logo
-│   └── data/mock.json                 ← demo fallback when API is unreachable
+│   └── data/mock.json                 ← sample of the /graph response, not used by the page
 │
 ├── scraper/                           ← Yahoo Finance bulk scraper
 │   ├── scraper.py                     ← StockScraper class (curl_cffi + async)

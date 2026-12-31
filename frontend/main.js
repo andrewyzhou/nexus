@@ -1,8 +1,8 @@
 /**
  * main.js — Nexus Frontend
  *
- * Tries the live backend first (GET /graph). If unreachable or empty,
- * falls back to ./data/mock.json so the demo still renders.
+ * Draws the graph from the backend (GET /graph). If that fails, it shows an
+ * error and leaves the user's saved graph alone.
  */
 const API_BASE = (typeof window !== 'undefined' && window.NEXUS_API)
   || 'http://localhost:5001/nexus/api';
@@ -96,20 +96,25 @@ const TRENDING_KINDS = [
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
 async function loadGraphData() {
-  try {
-    const res = await fetch(`${API_BASE}/graph`);
-    if (!res.ok) throw new Error(`API ${res.status}`);
-    const data = await res.json();
-    if (data && Array.isArray(data.nodes) && data.nodes.length > 0) {
-      console.info(`[nexus] loaded ${data.nodes.length} nodes / ${data.edges.length} edges from API`);
-      return { ...data, _source: 'api' };
-    }
-    console.warn('[nexus] API returned empty graph, falling back to mock');
-  } catch (err) {
-    console.warn('[nexus] API unreachable, falling back to mock:', err.message);
-  }
-  const mock = await fetch('./data/mock.json').then(r => r.json());
-  return { ...mock, _source: 'mock' };
+  const res = await fetch(`${API_BASE}/graph`);
+  if (!res.ok) throw new Error(`API ${res.status}`);
+  const data = await res.json();
+  if (!data.nodes?.length) throw new Error('API returned an empty graph');
+  console.info(`[nexus] loaded ${data.nodes.length} nodes / ${data.edges.length} edges from API`);
+  return data;
+}
+
+function showLoadError() {
+  const el = document.getElementById('graph-empty');
+  el.querySelector('.graph-empty-title').textContent = "We couldn't load the graph";
+  el.querySelector('.graph-empty-sub').textContent = 'Your saved graph is safe';
+  const retry = document.createElement('button');
+  retry.className = 'graph-empty-suggestion';
+  retry.textContent = 'Try again';
+  retry.style.cssText = 'grid-column: 1 / -1; justify-self: center';
+  retry.addEventListener('click', () => location.reload());
+  document.getElementById('graph-empty-suggestions').replaceChildren(retry);
+  el.hidden = false;
 }
 
 // Per-user storage key. Prefer the Firebase uid (so state follows the user
@@ -130,13 +135,11 @@ function getUserId() {
 }
 
 // Computed lazily so it picks up the Firebase uid after auth resolves.
-let STATE_KEY = `nexus_graph_state_anon`;
-const STATE_VERSION = 2;
+let STATE_KEY = 'nexus_graph_v3_anon';
 
 function saveState() {
   try {
     localStorage.setItem(STATE_KEY, JSON.stringify({
-      v:             STATE_VERSION,
       pinnedNodes:   [...pinnedNodes],
       shownTracks:   tracks.filter(t => !hiddenTracks.has(t.id)).map(t => t.id),
       excludedNodes: [...excludedNodes],
@@ -146,28 +149,28 @@ function saveState() {
 
 function loadState() {
   try {
-    const raw = localStorage.getItem(STATE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      // Discard state saved before versioning was added (broken all-hidden default)
-      if (!parsed.v || parsed.v < STATE_VERSION) {
-        localStorage.removeItem(STATE_KEY);
-        return null;
-      }
-      return parsed;
-    }
-    // One-time migration: adopt any state saved under the old un-scoped key
-    const legacy = localStorage.getItem('nexus_graph_state');
-    if (legacy) {
-      localStorage.removeItem('nexus_graph_state');
-      const parsed = JSON.parse(legacy);
-      if (parsed.v && parsed.v >= STATE_VERSION) {
-        localStorage.setItem(STATE_KEY, legacy);
-        return parsed;
-      }
-    }
-    return null;
+    return JSON.parse(localStorage.getItem(STATE_KEY)) || loadOldState();
   } catch (_) { return null; }
+}
+
+// Older versions saved the hidden tracks, so every track added since then looks
+// like one the user chose. Past this many, assume they are new and show none.
+const MAX_OLD_SHOWN_TRACKS = 100;
+
+// The old save is only read, never changed, so going back to an older version
+// of this page still works.
+function loadOldState() {
+  const raw = localStorage.getItem(`nexus_graph_state_${getUserId()}`)
+           || localStorage.getItem('nexus_graph_state');
+  const old = raw && JSON.parse(raw);
+  if (!old || !(old.v >= 2) || !old.hiddenTracks) return null;
+  const hidden = new Set(old.hiddenTracks);
+  const shown = tracks.map(t => t.id).filter(id => !hidden.has(id));
+  return {
+    pinnedNodes:   old.pinnedNodes,
+    shownTracks:   shown.length <= MAX_OLD_SHOWN_TRACKS ? shown : [],
+    excludedNodes: old.excludedNodes,
+  };
 }
 
 async function init() {
@@ -175,9 +178,16 @@ async function init() {
   if (window.nexusAuthReady) await window.nexusAuthReady;
 
   // Re-key state now that we know the Firebase uid (or anon fallback).
-  STATE_KEY = `nexus_graph_state_${getUserId()}`;
+  STATE_KEY = `nexus_graph_v3_${getUserId()}`;
 
-  const data = await loadGraphData();
+  let data;
+  try {
+    data = await loadGraphData();
+  } catch (err) {
+    console.error('[nexus] could not load the graph:', err);
+    showLoadError();
+    return;   // nothing is saved, so the user's graph stays as it was
+  }
   tracks   = data.tracks;
   trackById = new Map(tracks.map(t => [t.id, t]));
   allNodes = data.nodes.map(n => ({ ...n }));
@@ -190,18 +200,14 @@ async function init() {
 
   if (saved) {
     // We save the tracks that are shown, so a track added later stays hidden.
-    // Older saves listed hidden tracks only: start those with no tracks shown.
     const shown   = new Set(saved.shownTracks || []);
     hiddenTracks  = new Set([...validTrackIds].filter(id => !shown.has(id)));
-    pinnedNodes   = new Set(saved.pinnedNodes.filter(id => validNodeIds.has(id)));
+    pinnedNodes   = new Set((saved.pinnedNodes || []).filter(id => validNodeIds.has(id)));
     excludedNodes = new Set((saved.excludedNodes || []).filter(id => validNodeIds.has(id)));
   } else {
     // First visit: blank graph — user builds it themselves.
     hiddenTracks = new Set(tracks.map(t => t.id));
   }
-
-  const badge = document.getElementById('source-badge');
-  if (badge) badge.textContent = data._source === 'api' ? 'live' : 'demo';
 
   buildTrackCSS(tracks);
   buildSidebar();
@@ -209,7 +215,11 @@ async function init() {
   applyVisibility();
 
   const searchInput = document.getElementById('search-input');
-  searchInput.addEventListener('input', onSearch);
+  let searchTimer = null;
+  searchInput.addEventListener('input', e => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => onSearch(e), 100);
+  });
   searchInput.addEventListener('focus', () => { if (searchInput.value.trim()) onSearch({ target: searchInput }); });
   searchInput.addEventListener('blur', () => setTimeout(hideSearchDropdown, 150));
 
@@ -220,33 +230,7 @@ async function init() {
   refreshTrending();
   // Initial live-quote fetch covers Quick Start / On Graph / etc.
   refreshLiveQuotes();
-  // Pre-warm the server quote cache for all tickers in the background so
-  // that member rows show percent changes immediately when expanded.
-  prewarmQuotes();
-}
-
-async function prewarmQuotes() {
-  // All tickers: visible ones first so on-graph rows get data soonest.
-  const visibleTickers = new Set();
-  document.querySelectorAll('#sidebar [data-item-key^="company::"]').forEach(row => {
-    const node = nodeById.get(row.dataset.itemKey.split('::')[1]);
-    if (node?.ticker) visibleTickers.add(node.ticker.toUpperCase());
-  });
-  const rest = allNodes.map(n => n.ticker).filter(Boolean).map(t => t.toUpperCase()).filter(t => !visibleTickers.has(t));
-  const ordered = [...visibleTickers, ...rest];
-
-  const batches = [];
-  for (let i = 0; i < ordered.length; i += 200) batches.push(ordered.slice(i, i + 200));
-  await Promise.all(batches.map(async batch => {
-    try {
-      const r = await fetch(`${API_BASE}/quotes?tickers=${encodeURIComponent(batch.join(','))}`);
-      if (r.ok) {
-        const data = await r.json();
-        Object.assign(liveQuotes, data);
-        updateAllRowStates();
-      }
-    } catch (_) {}
-  }));
+  document.getElementById('sidebar-scroll').addEventListener('scroll', () => refreshLiveQuotes(150));
 }
 
 // ── Action helpers (used by every sidebar section) ──────────────────────────
@@ -819,39 +803,49 @@ function writeRowStats(row, node, priorPct) {
   if (pctEl) pctEl.innerHTML = renderChangePct(pct);
 }
 
-// Lazy-fetch live price + day-change for every ticker currently rendered
-// in the sidebar. Cheap when most are already cached server-side.
+// Fetch price + day-change for the company rows on screen, and again when more
+// rows are scrolled into view. Asking for every company would tie up the server.
+const QUOTE_MAX_AGE_MS = 5 * 60 * 1000;
+const QUOTE_MARGIN_PX  = 300;   // also load rows just outside the screen
+const quotesAskedAt = new Map();   // TICKER → time, also for tickers with no price
 let _quotesDebounceTimer = null;
 
-function refreshLiveQuotes() {
+function refreshLiveQuotes(delay = 0) {
   clearTimeout(_quotesDebounceTimer);
-  _quotesDebounceTimer = setTimeout(_doRefreshLiveQuotes, 0);
+  _quotesDebounceTimer = setTimeout(_doRefreshLiveQuotes, delay);
+}
+
+function companyRows() {
+  return [...document.querySelectorAll('#sidebar [data-item-key^="company::"], #detail-panel [data-item-key^="company::"]')]
+    .map(row => ({ row, node: nodeById.get(row.dataset.itemKey.split('::')[1]) }))
+    .filter(x => x.node?.ticker);
 }
 
 async function _doRefreshLiveQuotes() {
+  const now = Date.now();
   const need = new Set();
-  document.querySelectorAll('#sidebar [data-item-key^="company::"], #detail-panel [data-item-key^="company::"]').forEach(row => {
-    const id = row.dataset.itemKey.split('::')[1];
-    const node = nodeById.get(id);
-    const tk = node && node.ticker ? node.ticker.toUpperCase() : null;
-    if (tk && !liveQuotes[tk]) need.add(tk);
+  companyRows().forEach(({ row, node }) => {
+    const tk = node.ticker.toUpperCase();
+    if (now - (quotesAskedAt.get(tk) || 0) < QUOTE_MAX_AGE_MS) return;
+    const box = row.getBoundingClientRect();   // all zeros when collapsed
+    if (box.height && box.bottom > -QUOTE_MARGIN_PX && box.top < window.innerHeight + QUOTE_MARGIN_PX) need.add(tk);
   });
-
-  updateAllRowStates();
-
-  if (!need.size) return;
 
   const tickers = [...need];
   for (let i = 0; i < tickers.length; i += 200) {
     const batch = tickers.slice(i, i + 200);
+    batch.forEach(tk => quotesAskedAt.set(tk, now));
     try {
       const r = await fetch(`${API_BASE}/quotes?tickers=${encodeURIComponent(batch.join(','))}`);
-      if (r.ok) {
-        const data = await r.json();
-        Object.assign(liveQuotes, data);
-        updateAllRowStates();
-      }
-    } catch (_) {}
+      if (!r.ok) throw new Error(`API ${r.status}`);
+      const data = await r.json();
+      Object.assign(liveQuotes, data);
+      companyRows().forEach(({ row, node }) => {
+        if (data[node.ticker.toUpperCase()]) writeRowStats(row, node);
+      });
+    } catch (_) {
+      batch.forEach(tk => quotesAskedAt.delete(tk));   // ask again next time
+    }
   }
 }
 
@@ -998,9 +992,10 @@ function renderBrowseLeaf(leaf) {
         const stop = Math.min(idx + CHUNK, items.length);
         for (; idx < stop; idx++) body.appendChild(renderRow(items[idx], { }));
         if (idx < items.length) requestAnimationFrame(renderChunk);
-        else refreshLiveQuotes();   // hydrate stats once leaf is fully built
+        else { updateAllRowStates(); refreshLiveQuotes(); }   // sync once fully built
       };
       renderChunk();
+      refreshLiveQuotes();   // prices for the first rows, while the rest is built
     }
   });
 
@@ -1298,6 +1293,8 @@ function fuzzyScore(q, target) {
   return -1;
 }
 
+const MAX_TRACK_RESULTS = 20;
+
 function onSearch(e) {
   const q = e.target.value.trim().toLowerCase();
   searchQuery = q;
@@ -1317,10 +1314,10 @@ function onSearch(e) {
   if (!scoredTracks.length && !scoredNodes.length) { hideSearchDropdown(); return; }
 
   const nodesFirst = (scoredNodes[0]?.score ?? -1) >= (scoredTracks[0]?.score ?? -1);
-  showSearchDropdown(scoredTracks.map(x => x.t), scoredNodes.map(x => x.n), nodesFirst);
+  showSearchDropdown(scoredTracks.slice(0, MAX_TRACK_RESULTS).map(x => x.t), scoredNodes.map(x => x.n), nodesFirst, scoredTracks.length);
 }
 
-function showSearchDropdown(matchedTracks, matchedNodes, nodesFirst = false) {
+function showSearchDropdown(matchedTracks, matchedNodes, nodesFirst, trackCount) {
   let dropdown = document.getElementById('search-dropdown');
   if (!dropdown) {
     dropdown = document.createElement('div');
@@ -1334,7 +1331,9 @@ function showSearchDropdown(matchedTracks, matchedNodes, nodesFirst = false) {
     if (!matchedTracks.length) return;
     const header = document.createElement('div');
     header.className = 'search-dropdown-header';
-    header.textContent = 'Tracks';
+    header.textContent = trackCount > matchedTracks.length
+      ? `Tracks (top ${matchedTracks.length} of ${trackCount.toLocaleString()})`
+      : 'Tracks';
     dropdown.appendChild(header);
     matchedTracks.forEach(t => {
       const item = document.createElement('div');
@@ -1979,7 +1978,7 @@ function openPanel(d) {
     .then(r => r.ok ? r.json() : null)
     .then(info => {
       const el = document.getElementById('panel-about');
-      if (!el) return;
+      if (!el || selectedNode !== d) return;   // the user has opened another company
       if (info && info.description) {
         el.innerHTML = `<div class="panel-section-title">About</div><p class="panel-desc">${info.description}</p>`;
       }
@@ -1990,6 +1989,7 @@ function openPanel(d) {
     fetch(`${API_BASE}/companies/${encodeURIComponent(d.ticker)}/neighbors?type=supplier`).then(r => r.ok ? r.json() : { edges: [] }),
     fetch(`${API_BASE}/companies/${encodeURIComponent(d.ticker)}/neighbors?type=competitor`).then(r => r.ok ? r.json() : { edges: [] }),
   ]).then(([subData, supData, compData]) => {
+    if (selectedNode !== d) return;
     const extra = [
       ...(subData.edges || []).filter(e => e.source === d.ticker).map(e => ({ role: 'Subsidiaries', ticker: e.target })),
       ...(subData.edges || []).filter(e => e.target === d.ticker).map(e => ({ role: 'Parents',      ticker: e.source })),
