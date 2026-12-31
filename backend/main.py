@@ -6,11 +6,17 @@ import base64
 import hashlib
 import json
 import os
+import sys
+import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 import psycopg2
 import psycopg2.extras
 from config import DATABASE_URL
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from scraper.symbols import to_yahoo_symbol  # noqa: E402
 
 app = Flask(__name__)
 
@@ -1757,46 +1763,54 @@ def get_movers(kind):
 # 5min in-process to keep yfinance traffic cheap.
 
 _QUOTES_TTL = 5 * 60
-_quotes_cache: dict[str, tuple[float, dict]] = {}
+_quotes_cache: dict[str, tuple[float, dict | None]] = {}  # None = Yahoo has no price
 
 
-def _fetch_quotes(symbols: list[str]) -> dict[str, dict]:
-    """Batched 2-day download → today's price and day-over-day pct change.
-    yfinance.download with multiple tickers returns a multi-index DataFrame
-    (top-level = field, second = ticker); with one ticker it's flat."""
+# yf.download keeps its results in module globals, so two downloads at once in
+# one process lose each other's data. Always go through this function.
+_download_lock = threading.Lock()
+
+
+def _download_closes(tickers, period: str) -> dict[str, list[float]]:
+    """{ticker: daily closes, oldest first}. Tickers without data are left out."""
+    symbols = {t: to_yahoo_symbol(t) for t in tickers}
     if not symbols:
         return {}
-    df = yf.download(
-        tickers=symbols,
-        period="2d",
-        interval="1d",
-        group_by="ticker",
-        progress=False,
-        threads=True,
-        auto_adjust=False,
-    )
-    out: dict[str, dict] = {}
-    for s in symbols:
-        try:
-            if len(symbols) == 1:
-                rows = df
-            elif s in df.columns.get_level_values(0):
-                rows = df[s]
-            else:
-                continue
-            closes = rows["Close"].dropna()
-            if closes.empty:
-                continue
-            price = float(closes.iloc[-1])
-            change_pct = None
-            if len(closes) >= 2:
-                prev = float(closes.iloc[-2])
-                if prev:
-                    change_pct = (price - prev) / prev * 100
-            out[s] = {"price": price, "change_pct": change_pct}
-        except Exception:
-            continue
+    with _download_lock:
+        df = yf.download(
+            tickers=sorted(set(symbols.values())),
+            period=period,
+            interval="1d",
+            group_by="ticker",
+            progress=False,
+            threads=True,
+            auto_adjust=False,
+        )
+    if df is None or df.empty:
+        return {}
+    # Columns are (symbol, field) pairs, also when there is only one symbol.
+    found = set(df.columns.get_level_values(0))
+    out = {}
+    for ticker, symbol in symbols.items():
+        if symbol in found:
+            closes = [float(v) for v in df[symbol]["Close"].dropna()]
+            if closes:
+                out[ticker] = closes
     return out
+
+
+def _day_change_pct(closes: list[float]) -> float | None:
+    if len(closes) < 2 or not closes[-2]:
+        return None
+    return (closes[-1] - closes[-2]) / closes[-2] * 100
+
+
+def _fetch_quotes(tickers: list[str]) -> dict[str, dict]:
+    """Today's price and day-over-day pct change."""
+    return {
+        t: {"price": closes[-1], "change_pct": _day_change_pct(closes)}
+        for t, closes in _download_closes(tickers, "2d").items()
+    }
 
 
 # ── Track-page market data: live price + change_pct + 30d sparkline ─────
@@ -1814,51 +1828,24 @@ def _fetch_track_market_data(tickers: tuple[str, ...]) -> dict[str, dict]:
     hit = _track_mkt_cache.get(tickers)
     if hit and (time.time() - hit[0]) < _TRACK_MKT_TTL:
         return hit[1]
-    out: dict[str, dict] = {}
     try:
-        # 1y for the 52w range; 30d sparkline + 1d change derive from the same frame.
-        df = yf.download(
-            tickers=list(tickers),
-            period="1y",
-            interval="1d",
-            group_by="ticker",
-            progress=False,
-            threads=True,
-            auto_adjust=False,
-        )
+        # 1y for the 52w range; 30d sparkline + 1d change derive from the same data.
+        closes_by_ticker = _download_closes(tickers, "1y")
     except Exception as e:
         print(f"[nexus] track market data fetch failed: {e}")
         return {}
-    for s in tickers:
-        try:
-            if len(tickers) == 1:
-                rows = df
-            elif s in df.columns.get_level_values(0):
-                rows = df[s]
-            else:
-                continue
-            closes = rows["Close"].dropna()
-            if closes.empty:
-                continue
-            price = float(closes.iloc[-1])
-            change_pct = None
-            if len(closes) >= 2:
-                prev = float(closes.iloc[-2])
-                if prev:
-                    change_pct = (price - prev) / prev * 100
-            sparkline   = [float(v) for v in closes.tolist()[-30:]]
-            week52_high = float(closes.max())
-            week52_low  = float(closes.min())
-            out[s] = {
-                "price":       price,
-                "change_pct":  change_pct,
-                "sparkline":   sparkline,
-                "week52_high": week52_high,
-                "week52_low":  week52_low,
-            }
-        except Exception:
-            continue
-    _track_mkt_cache[tickers] = (time.time(), out)
+    out = {
+        t: {
+            "price":       closes[-1],
+            "change_pct":  _day_change_pct(closes),
+            "sparkline":   closes[-30:],
+            "week52_high": max(closes),
+            "week52_low":  min(closes),
+        }
+        for t, closes in closes_by_ticker.items()
+    }
+    if out:  # an empty answer is most likely an outage, so ask again next time
+        _track_mkt_cache[tickers] = (time.time(), out)
     return out
 
 
@@ -1877,16 +1864,18 @@ def get_quotes():
     for s in symbols:
         hit = _quotes_cache.get(s)
         if hit and (now - hit[0]) < _QUOTES_TTL:
-            out[s] = hit[1]
+            if hit[1]:
+                out[s] = hit[1]
         else:
             missing.append(s)
 
     if missing:
         try:
             fresh = _fetch_quotes(missing)
-            for s, q in fresh.items():
-                _quotes_cache[s] = (now, q)
-                out[s] = q
+            out.update(fresh)
+            if fresh:  # nothing at all is most likely an outage, so don't remember it
+                for s in missing:
+                    _quotes_cache[s] = (now, fresh.get(s))
         except Exception as e:
             print(f"[nexus] quotes fetch failed for {missing[:5]}…: {e}")
 
@@ -1894,35 +1883,6 @@ def get_quotes():
 
 
 app.register_blueprint(api)
-
-
-def _prewarm_quotes():
-    """Seed _quotes_cache for every company at startup so the first page load
-    doesn't hit yfinance cold. Runs in a daemon thread — won't block startup."""
-    import threading
-    def _run():
-        try:
-            conn = get_conn()
-            cur = conn.cursor()
-            cur.execute("SELECT ticker FROM companies")
-            tickers = [r[0] for r in cur.fetchall()]
-        except Exception:
-            return
-        now = time.time()
-        BATCH = 200
-        for i in range(0, len(tickers), BATCH):
-            batch = tickers[i:i + BATCH]
-            try:
-                fresh = _fetch_quotes(batch)
-                for s, q in fresh.items():
-                    _quotes_cache[s] = (now, q)
-                print(f"[nexus] prewarm quotes {i}–{i+len(batch)} done")
-            except Exception as e:
-                print(f"[nexus] prewarm quotes batch {i} failed: {e}")
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-
-_prewarm_quotes()
 
 
 # Tiny root so an ops-level `curl /nexus/api/` returns something useful instead

@@ -169,6 +169,9 @@ def main() -> None:
     print("\nSeeding supplier + subsidiary edges from SEC filings...")
     seed_relationships()
 
+    if len(results) < len(tickers) / 2:
+        raise SystemExit(f"\nPARTIAL: Yahoo returned only {len(results)} of {len(tickers)} tickers. "
+                         "The others keep their last values.")
     print("\nDone. Backend is ready to serve live data.")
 
 

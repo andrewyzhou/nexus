@@ -76,6 +76,7 @@ def db(_db_schema):
     
     # Truncate tables to reset DB state for the next test
     try:
+        conn.rollback()  # autocommit can't be set while a query is open
         conn.autocommit = True
         cursor = conn.cursor()
         cursor.execute("TRUNCATE TABLE company_tracks, relationships, companies, investment_tracks RESTART IDENTITY CASCADE;")

@@ -348,7 +348,11 @@ class StockScraper:
         rate_limiter = _RateLimiter(rate_per_sec)
 
         async with AsyncSession(impersonate="chrome") as session:
-            crumb = await self._async_auth(session)
+            try:
+                crumb = await self._async_auth(session)
+            except RuntimeError as e:
+                print(f"  [auth] batch skipped, will retry later: {e}", file=sys.stderr)
+                return [], [], True
             state = {"crumb": crumb, "auth_lock": asyncio.Lock()}
 
             tasks = [

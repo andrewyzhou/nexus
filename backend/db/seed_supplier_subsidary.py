@@ -1,6 +1,7 @@
 import json
 import re
 import psycopg2
+from psycopg2.extras import execute_values
 from pathlib import Path
 import sys
 import os
@@ -161,6 +162,7 @@ def seed_relationships():
         else:
             records = data
 
+        edges = set()
         for record in records:
             source_ticker = record.get("ticker")
             if not source_ticker:
@@ -187,17 +189,37 @@ def seed_relationships():
                 if actual_target == actual_source:
                     continue
 
-                cursor.execute("""
-                    INSERT INTO relationships (source_ticker, target_ticker, relationship_type)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (source_ticker, target_ticker, relationship_type) DO NOTHING
-                """, (actual_source, actual_target, rel_type))
-                
-                if cursor.rowcount > 0:
-                    if rel_type == "supplier":
-                        inserted_suppliers += 1
-                    else:
-                        inserted_subsidiaries += 1
+                # Edges point supplier -> customer and parent -> subsidiary.
+                # The supplier file is keyed by the customer, so flip those.
+                if rel_type == "supplier":
+                    edges.add((actual_target, actual_source))
+                else:
+                    edges.add((actual_source, actual_target))
+
+        if not edges:
+            return
+        if rel_type == "supplier":
+            # Older loads stored these backwards. Remove the backwards copies,
+            # but keep pairs where each company really supplies the other.
+            backwards = [(t, s) for s, t in edges if (t, s) not in edges]
+            if backwards:
+                execute_values(cursor, """
+                    DELETE FROM relationships r USING (VALUES %s) AS v(s, t)
+                    WHERE r.source_ticker = v.s AND r.target_ticker = v.t
+                      AND r.relationship_type = 'supplier'
+                """, backwards, page_size=len(backwards))
+                if cursor.rowcount:
+                    print(f"  Turned around {cursor.rowcount} backwards supplier edges")
+        added = execute_values(cursor, """
+            INSERT INTO relationships (source_ticker, target_ticker, relationship_type)
+            VALUES %s
+            ON CONFLICT (source_ticker, target_ticker, relationship_type) DO NOTHING
+            RETURNING id
+        """, [(s, t, rel_type) for s, t in sorted(edges)], fetch=True)
+        if rel_type == "supplier":
+            inserted_suppliers += len(added)
+        else:
+            inserted_subsidiaries += len(added)
 
     print("Seeding suppliers...")
     process_file(suppliers_path, "suppliers", "supplier")
