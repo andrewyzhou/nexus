@@ -25,7 +25,7 @@ const EDGE_COLORS = {
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-// marketCap comes from the API in billions (e.g. 0.42 = $420M)
+// marketCap comes from the API in billions of US dollars (e.g. 0.42 = $420M)
 function fmtCap(b) {
   if (b == null) return '—';
   if (b >= 1000) return '$' + (b / 1000).toFixed(2) + 'T';
@@ -761,13 +761,6 @@ function renderChangePct(p) {
   const cls = v >= 0 ? 'sb-pct sb-pct--up' : 'sb-pct sb-pct--down';
   const sign = v >= 0 ? '+' : '';
   return `<span class="${cls}">${sign}${v.toFixed(2)}%</span>`;
-}
-
-function fmtPrice(p) {
-  if (p == null) return '';
-  const v = Number(p);
-  if (!isFinite(v)) return '';
-  return '$' + v.toFixed(v >= 100 ? 0 : 2);
 }
 
 // Track stats helpers — derive from the loaded /graph payload, no API call.
@@ -1779,9 +1772,8 @@ function openPanel(d) {
       return { ticker: tkr, role };
     });
 
-  const mcap = d.marketCap || 0;
-  const capStr = fmtCap(mcap);
-  const priceStr = d.price != null ? '$' + Number(d.price).toFixed(2) : '—';
+  const capStr = fmtCap(d.marketCap);
+  const priceStr = fmtPrice(d.price, d.currency);
 
   document.getElementById('panel-inner').innerHTML = `
     <div class="panel-header">

@@ -14,6 +14,7 @@ from pathlib import Path
 import psycopg2
 import psycopg2.extras
 from config import DATABASE_URL
+from fx import download_usd_rates, main_currency, to_usd
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from scraper.symbols import to_yahoo_symbol  # noqa: E402
@@ -920,6 +921,28 @@ def _stream_track_summary(slug: str, track_name: str,
     yield emit({"type": "done", "data": payload})
 
 
+_FX_TTL = 12 * 60 * 60
+_fx_cache: dict[str, tuple[float, float]] = {}  # currency -> (time, US dollars for one unit)
+
+
+def _live_usd(amount, currency: str | None) -> float | None:
+    """An amount from Yahoo in US dollars. None when there is no exchange rate."""
+    if not currency or currency == "USD":
+        return amount
+    main_unit = main_currency(currency)
+    hit = _fx_cache.get(main_unit)
+    if not hit or time.time() - hit[0] > _FX_TTL:
+        try:
+            with _download_lock:
+                rate = download_usd_rates([main_unit]).get(main_unit)
+        except Exception as e:
+            print(f"[nexus] exchange rate failed: {e}")
+            rate = None
+        if rate:
+            hit = _fx_cache[main_unit] = (time.time(), rate)
+    return to_usd(amount, currency, {main_unit: hit[1]}) if hit else None
+
+
 @api.route("/companies/<ticker>/live")
 def get_company_live(ticker):
     """Pull a fresh quote from Yahoo Finance via yfinance."""
@@ -942,7 +965,8 @@ def get_company_live(ticker):
         "country":            info.get("country"),
         "price":              info.get("currentPrice") or info.get("regularMarketPrice"),
         "changePercent":      change_pct / 100 if change_pct is not None else None,
-        "marketCap":          info.get("marketCap"),
+        "currency":           info.get("currency"),  # of the prices
+        "marketCap":          _live_usd(info.get("marketCap"), info.get("currency")),
         "trailingPE":         info.get("trailingPE"),
         "forwardPE":          info.get("forwardPE"),
         "trailingEPS":        info.get("trailingEps"),
@@ -1011,7 +1035,7 @@ def get_track(slug):
 
     cursor.execute("""
         SELECT c.ticker, c.name, c.sector, c.industry, c.price, c.market_cap,
-               c.pe_ratio, c.eps, c.website
+               c.pe_ratio, c.eps, c.website, c.currency
         FROM companies c
         JOIN company_tracks ct ON ct.company_id = c.id
         WHERE ct.track_id = %s
@@ -1021,7 +1045,7 @@ def get_track(slug):
         {
             "ticker": r[0], "name": r[1], "sector": r[2], "industry": r[3],
             "price": r[4], "market_cap": r[5], "pe_ratio": r[6], "eps": r[7],
-            "website": r[8],
+            "website": r[8], "currency": r[9],  # of the price
         }
         for r in cursor.fetchall()
     ]
@@ -1072,7 +1096,7 @@ def get_graph():
     track_id_by_db_id = {db_id: slugify(name) for db_id, name in track_rows}
 
     cursor.execute("""
-        SELECT c.id, c.ticker, c.name, c.sector, c.market_cap, c.price,
+        SELECT c.id, c.ticker, c.name, c.sector, c.market_cap, c.price, c.currency,
                COALESCE(
                  array_agg(ct.track_id) FILTER (WHERE ct.track_id IS NOT NULL),
                  ARRAY[]::int[]
@@ -1082,15 +1106,16 @@ def get_graph():
         GROUP BY c.id
     """)
     nodes = []
-    for cid, ticker, name, sector, market_cap, price, track_ids in cursor.fetchall():
+    for cid, ticker, name, sector, market_cap, price, currency, track_ids in cursor.fetchall():
         slugs = [track_id_by_db_id[t] for t in track_ids if t in track_id_by_db_id]
         nodes.append({
             "id": ticker.lower(),
             "ticker": ticker,
             "name": name,
             "sector": sector,
-            "marketCap": (market_cap or 0) / 1e9,
+            "marketCap": market_cap / 1e9 if market_cap is not None else None,  # US$ billions
             "price": price,
+            "currency": currency,  # of the price
             "track": slugs[0] if slugs else "uncategorized",
             "tracks": slugs,
         })
@@ -1809,7 +1834,8 @@ def _fetch_quotes(tickers: list[str]) -> dict[str, dict]:
     """Today's price and day-over-day pct change."""
     return {
         t: {"price": closes[-1], "change_pct": _day_change_pct(closes)}
-        for t, closes in _download_closes(tickers, "2d").items()
+        # 5 days, because "2d" often holds only one close for foreign companies.
+        for t, closes in _download_closes(tickers, "5d").items()
     }
 
 

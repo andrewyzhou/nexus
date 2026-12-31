@@ -153,7 +153,7 @@ function renderStock(d, dbData) {
   const mcapEl = document.getElementById('stock-meta-mcap');
   const peEl = document.getElementById('stock-meta-pe');
 
-  priceEl.textContent = d.price != null ? `$${fmtNum(d.price)}` : '—';
+  priceEl.textContent = fmtPrice(d.price, d.currency);
 
   if (d.changePercent != null) {
     const pct = d.changePercent * 100;
@@ -169,10 +169,10 @@ function renderStock(d, dbData) {
   // Key stats grid — 52w range cell first (spans 2 cols, replaces the
   // standalone High/Low cells), then the rest in the usual order.
   const stats = [
-    ['Open',           d.open != null ? `$${fmtNum(d.open)}` : '—'],
-    ['Previous close', d.previousClose != null ? `$${fmtNum(d.previousClose)}` : '—'],
-    ['Day high',       d.dayHigh != null ? `$${fmtNum(d.dayHigh)}` : '—'],
-    ['Day low',        d.dayLow != null ? `$${fmtNum(d.dayLow)}` : '—'],
+    ['Open',           fmtPrice(d.open, d.currency)],
+    ['Previous close', fmtPrice(d.previousClose, d.currency)],
+    ['Day high',       fmtPrice(d.dayHigh, d.currency)],
+    ['Day low',        fmtPrice(d.dayLow, d.currency)],
     ['Volume',         d.volume != null ? d.volume.toLocaleString() : '—'],
     ['Avg volume',     d.avgVolume != null ? d.avgVolume.toLocaleString() : '—'],
     ['EPS (TTM)',      fmtNum(d.trailingEPS)],
@@ -184,7 +184,7 @@ function renderStock(d, dbData) {
 
   const rangeCellHtml = build52wStatCell(
     d.fiftyTwoWeekLow, d.fiftyTwoWeekHigh, d.price,
-    d.changePercent
+    d.changePercent, d.currency
   );
 
   document.getElementById('stats-grid').innerHTML = rangeCellHtml + stats.map(([k, v]) => `
@@ -195,7 +195,7 @@ function renderStock(d, dbData) {
   `).join('');
 }
 
-function build52wStatCell(low, high, price, changePct) {
+function build52wStatCell(low, high, price, changePct, currency) {
   if (low == null || high == null || price == null) return '';
   const span = high - low;
   if (!(span > 0)) return '';
@@ -208,11 +208,11 @@ function build52wStatCell(low, high, price, changePct) {
     <div class="stat-cell stat-52w">
       <div class="stat-label">52 Week Range</div>
       <div class="range-bar-wide ${cls}">
-        <span class="range-end range-end-low">$${fmtNum(low)}</span>
+        <span class="range-end range-end-low">${fmtPrice(low, currency)}</span>
         <div class="range-track-wide">
           <div class="range-marker" style="left:${pct.toFixed(1)}%"></div>
         </div>
-        <span class="range-end range-end-high">$${fmtNum(high)}</span>
+        <span class="range-end range-end-high">${fmtPrice(high, currency)}</span>
       </div>
       <div class="stat-sub">${fromLow.toFixed(1)}% from low · ${toHigh.toFixed(1)}% to high</div>
     </div>

@@ -28,6 +28,8 @@ def supplier_edges(db, tmp_path, monkeypatch, suppliers, existing=()):
     for kind, data in files.items():
         (tmp_path / f"{kind}.json").write_text(json.dumps(data))
     monkeypatch.setattr(rel, "ensure_local", lambda kind, path: tmp_path / f"{kind}.json")
+    cur.execute("ALTER TABLE relationships DROP COLUMN IF EXISTS origin")  # as on the live site today
+    db.commit()
     rel.seed_relationships()
     rel.seed_relationships()  # a second night must change nothing
     cur.execute("SELECT source_ticker, target_ticker, relationship_type FROM relationships ORDER BY 3, 1, 2")

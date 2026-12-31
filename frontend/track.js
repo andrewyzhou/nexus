@@ -415,7 +415,7 @@ function buildRow(c, i) {
     : `<td class="col-trend"><span class="cell-pe-empty">—</span></td>`;
 
   const rangeCell = (c.week52_low != null && c.week52_high != null && c.price != null)
-    ? `<td class="col-range">${build52wRange(c.week52_low, c.week52_high, c.price, change)}</td>`
+    ? `<td class="col-range">${build52wRange(c.week52_low, c.week52_high, c.price, change, c.currency)}</td>`
     : `<td class="col-range"><span class="cell-pe-empty">—</span></td>`;
 
   const pe = c.pe_ratio != null
@@ -432,7 +432,7 @@ function buildRow(c, i) {
         </a>
       </td>
       <td class="col-name">${escapeHtml(c.name || '')}</td>
-      <td class="col-num">${c.price != null ? `$${fmtNum(c.price)}` : '—'}</td>
+      <td class="col-num">${fmtPrice(c.price, c.currency)}</td>
       <td class="col-num ${changeClass}">${changeStr}</td>
       ${sparklineCell}
       ${rangeCell}
@@ -442,13 +442,13 @@ function buildRow(c, i) {
   `;
 }
 
-function build52wRange(lo, hi, price, change) {
+function build52wRange(lo, hi, price, change, currency) {
   const span = hi - lo;
   if (!(span > 0)) return '<span class="cell-pe-empty">—</span>';
   const pct = Math.max(0, Math.min(1, (price - lo) / span)) * 100;
   const positive = change == null || change >= 0;
   const cls = positive ? 'range-pos' : 'range-neg';
-  const tip = `52w low ${fmtMoney(lo)} → high ${fmtMoney(hi)} · current ${fmtMoney(price)}`;
+  const tip = `52w low ${fmtPrice(lo, currency)} → high ${fmtPrice(hi, currency)} · current ${fmtPrice(price, currency)}`;
   return `
     <div class="range-bar ${cls}" title="${escapeHtml(tip)}">
       <div class="range-track"></div>

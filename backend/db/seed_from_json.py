@@ -1,6 +1,5 @@
 import json
 import psycopg2
-import psycopg2.extras
 import sys
 from pathlib import Path
 
@@ -13,7 +12,7 @@ try:
     from db.seed_supplier_subsidary import seed_relationships
 except ModuleNotFoundError:
     from seed_supplier_subsidary import seed_relationships
-from db.seed_prod import row_from_yahoo, INSERT_SQL
+from db.seed_prod import save_companies
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 JSON_PATH = REPO_ROOT / "scraper" / "data" / "processed" / "stock_data.json"
@@ -33,9 +32,7 @@ def main():
     cursor = conn.cursor()
     create_tracks_tables(cursor)
 
-    rows = [r for r in (row_from_yahoo(e) for e in results) if r]
-    print(f"  inserting {len(rows)} company rows...")
-    psycopg2.extras.execute_values(cursor, INSERT_SQL, rows, page_size=500)
+    print(f"  saved {save_companies(cursor, results)} companies")
     conn.commit()
 
     print(f"Linking tracks...")

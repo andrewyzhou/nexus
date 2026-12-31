@@ -12,10 +12,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(REPO_ROOT))
+from scripts.apply_track_cleanup import RENAMES  # noqa: E402  (typos and duplicates, fixed by hand)
+
 TRACKS_FILE = REPO_ROOT / "ticker_track.json"
 TRACKS_S3_URI = os.getenv(
     "NEXUS_TRACKS_S3_URI", "s3://ipickai-storage/metadata/ticker_track.json"
@@ -50,7 +54,7 @@ def read_tracks(path: Path) -> dict[str, str]:
             raise BadTracksFile("a track name is not text")
         # A name of only dashes means "no track yet".
         if ticker.strip() and name.strip().strip("-").strip():
-            tracks[ticker.strip()] = name.strip()
+            tracks[ticker.strip().upper()] = RENAMES.get(name.strip(), name.strip())
     if not tracks:
         raise BadTracksFile("no tickers with a track")
     return tracks
